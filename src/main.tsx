@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./styles.css";
+import "./appearance.css";
 
 const canonicalAppBaseUrl = (import.meta.env.VITE_CANONICAL_APP_BASE_URL ?? "").trim();
 let redirectingToCanonical = false;

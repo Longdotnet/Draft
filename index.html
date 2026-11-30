@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi" data-type="software" data-radius="soft" data-buttons="solid" data-motion="quiet">
+<html lang="vi" data-type="software" data-radius="soft" data-buttons="solid" data-motion="quiet" data-appearance="arena">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -23,6 +23,13 @@
       rel="stylesheet"
     />
     <title>ZYRO Draft · Điều phối bóng chuyền</title>
+    <link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400..700&family=Funnel+Sans:wght@400..600&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <script>
+      try {
+        var appearance = localStorage.getItem("zyro-draft-appearance");
+        if (["arena", "court", "mint"].includes(appearance)) document.documentElement.dataset.appearance = appearance;
+      } catch (_) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

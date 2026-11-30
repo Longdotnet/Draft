@@ -10,6 +10,7 @@ import { ZaloAutoSessionOperationsPanel } from "../components/ZaloAutoSessionOpe
 import { ZaloCommunityTipSettingsPanel } from "../components/ZaloCommunityTipSettingsPanel";
 import { ZaloGreetingTestPanel } from "../components/ZaloGreetingTestPanel";
 import { ZaloOverbookAdminPanel } from "../components/ZaloOverbookAdminPanel";
+import { AppearanceSelector } from "../components/Appearance";
 
 type ExceptionFocus = "bot-overbook-control" | "auto-session-control" | "draft-workspace" | "match-settlement";
 
@@ -47,7 +48,7 @@ export function AppHome() {
   }, []);
 
   return (
-    <main className="app-shell">
+    <main className={`app-shell${exceptionTarget ? " app-exception" : ""}`}>
       <a className="skip-link" href="#main-workspace">Bỏ qua điều hướng</a>
       {exceptionTarget?.focus !== "match-settlement" ? (
         <header className="app-header">
@@ -75,9 +76,12 @@ export function AppHome() {
             </nav>
           ) : null}
 
-          <div className="header-meta">
-            <span className="status-dot" aria-hidden="true" />
-            <span>{exceptionTarget ? "Exception từ Zalo" : "Zalo + Web"}</span>
+          <div className="app-header-controls">
+            <AppearanceSelector />
+            <div className="header-meta">
+              <span className="status-dot" aria-hidden="true" />
+              <span>{exceptionTarget ? "Exception từ Zalo" : "Zalo + Web"}</span>
+            </div>
           </div>
         </header>
       ) : null}

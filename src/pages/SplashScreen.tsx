@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { ArrowRight, Bot, Check, Gift, UsersRound, Volleyball } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { AppearanceSelector } from "../components/Appearance";
 
 export function SplashScreen() {
   const navigate = useNavigate();
@@ -20,9 +21,12 @@ export function SplashScreen() {
           <span className="splash-brand-mark"><Volleyball size={20} aria-hidden="true" /></span>
           <span>ZYRO <b>Draft</b></span>
         </a>
-        <button className="splash-nav-action" type="button" onClick={() => navigate("/app")}>
-          Mở bảng điều phối <ArrowRight size={16} aria-hidden="true" />
-        </button>
+        <div className="splash-nav-controls">
+          <AppearanceSelector />
+          <button className="splash-nav-action" type="button" onClick={() => navigate("/app")}>
+            Mở bảng điều phối <ArrowRight size={16} aria-hidden="true" />
+          </button>
+        </div>
       </nav>
 
       <section className="splash-hero" data-enter>
@@ -54,7 +58,7 @@ export function SplashScreen() {
                 <span className="splash-dot" />
                 <strong>ZYRO Draft</strong>
               </div>
-              <span className="splash-live">Live</span>
+              <span className="splash-live">Xem trước</span>
             </div>
             <div className="splash-window-body">
               <div className="splash-ui-heading">
