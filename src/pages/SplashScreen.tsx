@@ -1,7 +1,6 @@
 import { useEffect } from "react";
-import { Gift, Volleyball } from "lucide-react";
+import { ArrowRight, Bot, Check, Gift, UsersRound, Volleyball } from "lucide-react";
 import { useNavigate } from "react-router-dom";
-import { DottedSurface } from "../components/ui/dotted-surface";
 
 export function SplashScreen() {
   const navigate = useNavigate();
@@ -15,34 +14,81 @@ export function SplashScreen() {
   }, [navigate]);
 
   return (
-    <main className="relative min-h-screen overflow-hidden bg-[#070b1a] text-white">
-      <DottedSurface className="opacity-95" />
-      <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_18%,rgba(56,189,248,0.20),transparent_34%),linear-gradient(180deg,rgba(7,11,26,0.20),rgba(7,11,26,0.94))]" />
+    <main className="splash-page">
+      <nav className="splash-nav" aria-label="Điều hướng chính">
+        <a className="splash-brand" href="/" aria-label="ZYRO Draft">
+          <span className="splash-brand-mark"><Volleyball size={20} aria-hidden="true" /></span>
+          <span>ZYRO <b>Draft</b></span>
+        </a>
+        <button className="splash-nav-action" type="button" onClick={() => navigate("/app")}>
+          Mở bảng điều phối <ArrowRight size={16} aria-hidden="true" />
+        </button>
+      </nav>
 
-      <section className="relative z-10 mx-auto flex min-h-screen w-full max-w-4xl flex-col items-center justify-center px-6 py-10 text-center">
-        <div className="mb-7 grid h-20 w-20 place-items-center rounded-lg border border-white/15 bg-white/10 shadow-glow backdrop-blur">
-          <Volleyball size={42} aria-hidden="true" />
+      <section className="splash-hero" data-enter>
+        <div className="splash-copy">
+          <p className="splash-kicker">Điều phối bóng chuyền</p>
+          <h1>Chia đội bóng chuyền cho ZYRO</h1>
+          <p className="splash-lead">
+            Chọn buổi chơi, kiểm tra danh sách, chọn captain và hoàn tất draft trong cùng một luồng.
+            Zalo tiếp tục theo dõi những việc cần người xử lý.
+          </p>
+          <div className="splash-fact" aria-label="Ba bước chính">
+            <span>03 bước</span>
+            <span>Buổi chơi</span>
+            <span>Captain</span>
+            <span>Draft</span>
+          </div>
+          <div className="splash-actions">
+            <button className="button-primary splash-primary" type="button" onClick={() => navigate("/app")}>
+              Mở bảng điều phối <ArrowRight size={17} aria-hidden="true" />
+            </button>
+            <span>Tự mở sau 10 giây</span>
+          </div>
         </div>
 
-        <p className="eyebrow mb-3">Nhóm của Nick</p>
-        <h1 className="text-5xl font-black tracking-normal text-white sm:text-7xl">Sân UTE</h1>
-        <p className="mt-5 max-w-2xl text-lg font-semibold leading-8 text-sky-100 sm:text-xl">
-          Chia đội vui nhưng công bằng
-        </p>
-
-        <div className="mt-10 w-full max-w-md rounded-lg border border-white/10 bg-white/10 p-4 shadow-glow backdrop-blur">
-          <div className="flex items-center justify-center gap-2 text-sm font-black text-orange-100">
-            <Gift size={18} aria-hidden="true" />
-            <span>Đang chuẩn bị...</span>
+        <div className="splash-ui-stage" aria-label="Xem trước luồng ZYRO Draft">
+          <div className="splash-window">
+            <div className="splash-window-bar">
+              <div>
+                <span className="splash-dot" />
+                <strong>ZYRO Draft</strong>
+              </div>
+              <span className="splash-live">Live</span>
+            </div>
+            <div className="splash-window-body">
+              <div className="splash-ui-heading">
+                <div>
+                  <small>Buổi thi đấu</small>
+                  <strong>Luồng chia đội</strong>
+                </div>
+                <Gift size={22} aria-hidden="true" />
+              </div>
+              <div className="splash-flow-list">
+                <div className="splash-flow-row active">
+                  <span><Check size={15} aria-hidden="true" /></span>
+                  <div><strong>Danh sách tham gia</strong><small>Kiểm tra roster và slot</small></div>
+                </div>
+                <div className="splash-flow-row">
+                  <span><UsersRound size={15} aria-hidden="true" /></span>
+                  <div><strong>Chọn captain</strong><small>Chọn đại diện trước khi draft</small></div>
+                </div>
+                <div className="splash-flow-row">
+                  <span><Gift size={15} aria-hidden="true" /></span>
+                  <div><strong>Bốc túi & chốt team</strong><small>Kết quả sẵn sàng để chia sẻ</small></div>
+                </div>
+              </div>
+            </div>
           </div>
-          <div className="mt-4 h-2 overflow-hidden rounded-md bg-white/15">
-            <div className="splash-progress h-full rounded-md bg-orange-400" />
+
+          <div className="splash-mini-card">
+            <span><Bot size={18} aria-hidden="true" /></span>
+            <div>
+              <small>Zalo bot</small>
+              <strong>Theo dõi lifecycle</strong>
+            </div>
           </div>
         </div>
-
-        <p className="mt-7 max-w-2xl text-sm font-semibold leading-6 text-slate-300">
-          Random có kiểm soát · Bốc thăm theo đại diện · Cân bằng đội hình
-        </p>
       </section>
     </main>
   );

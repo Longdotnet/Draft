@@ -971,7 +971,7 @@ export function DbDraftFlow() {
 
   if (!token || !user) {
     return (
-      <section className="screen-frame">
+      <section className="screen-frame auth-screen">
         <div className="screen-stack">
           <div className="screen-heading">
             <div>
@@ -1003,7 +1003,7 @@ export function DbDraftFlow() {
             </button>
           </div>
 
-          <form className="tool-panel" onSubmit={handleAuth}>
+          <form className="tool-panel auth-panel" onSubmit={handleAuth}>
             <div className="form-grid">
               {authMode === "register" && (
                 <label className="field">

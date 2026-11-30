@@ -414,51 +414,29 @@ export function MatchAutopilotCenter() {
   }
 
   return (
-    <section
-      id="autopilot-center"
-      style={{
-        margin: "24px auto 0",
-        maxWidth: 1180,
-        padding: 20,
-        borderRadius: 20,
-        border: "1px solid rgba(34,197,94,.2)",
-        background: "linear-gradient(145deg, rgba(8,47,73,.92), rgba(15,23,42,.94))",
-        color: "#e2e8f0",
-      }}
-    >
-      <div style={{ display: "flex", justifyContent: "space-between", gap: 14, alignItems: "flex-start", flexWrap: "wrap" }}>
-        <div style={{ maxWidth: 760 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+    <section id="autopilot-center" className="autopilot-panel">
+      <div className="autopilot-header">
+        <div className="autopilot-intro">
+          <div className="autopilot-title">
             <Bot size={23} />
-            <h2 style={{ margin: 0 }}>Match Autopilot Center</h2>
+            <h2>Match Autopilot Center</h2>
           </div>
-          <p style={{ margin: "8px 0 0", color: "#cbd5e1", lineHeight: 1.55 }}>
+          <p>
             Client làm việc trên Zalo trước. Website chỉ sáng cảnh báo khi có exception mà bot không nên tự quyết.
             Trạng thái tự làm mới mỗi 30 giây; session đã link Zalo ưu tiên lifecycle authoritative từ backend.
           </p>
         </div>
         <button
+          className="button-secondary autopilot-refresh"
           type="button"
           disabled={loading}
           onClick={() => void load()}
-          style={{
-            display: "inline-flex",
-            gap: 7,
-            alignItems: "center",
-            border: 0,
-            borderRadius: 10,
-            padding: "10px 14px",
-            background: "#334155",
-            color: "#f8fafc",
-            fontWeight: 800,
-            cursor: loading ? "wait" : "pointer",
-          }}
         >
           <RefreshCw size={16} /> {loading ? "Đang kiểm tra…" : "Kiểm tra ngay"}
         </button>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10, marginTop: 16 }}>
+      <div className="autopilot-stats">
         <Stat label="Bot/Zalo xử lý tiếp" value={stats.noWebsite} helper="Không cần mở thêm màn web" />
         <Stat label="Cần admin trên web" value={stats.needsWebsite} helper="Exception thật sự cần người quyết" attention={stats.needsWebsite > 0} />
         <Stat label="Đã xong / đã dừng" value={stats.done} helper="Không còn việc chuẩn bị tự động" />
@@ -466,89 +444,65 @@ export function MatchAutopilotCenter() {
       </div>
 
       {cards.length === 0 && !loading ? (
-        <div style={{ marginTop: 16, padding: 16, borderRadius: 14, background: "rgba(15,23,42,.58)", color: "#94a3b8" }}>
+        <div className="autopilot-empty">
           Chưa có session để theo dõi.
         </div>
       ) : null}
 
-      <div style={{ display: "grid", gap: 12, marginTop: 16 }}>
+      <div className="autopilot-list">
         {cards.map((card) => (
           <article
             key={card.id}
-            style={{
-              padding: 16,
-              borderRadius: 16,
-              border: card.needsWebsite ? "1px solid rgba(251,191,36,.38)" : "1px solid rgba(148,163,184,.2)",
-              background: card.needsWebsite ? "rgba(120,53,15,.16)" : "rgba(15,23,42,.58)",
-            }}
+            className={`autopilot-card${card.needsWebsite ? " attention" : ""}`}
           >
-            <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+            <div className="autopilot-card-head">
               <div>
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <div className="autopilot-card-title">
                   {card.needsWebsite ? <TriangleAlert size={18} /> : <CheckCircle2 size={18} />}
-                  <strong style={{ fontSize: 17 }}>{card.name}</strong>
-                  <span style={{ padding: "3px 8px", borderRadius: 999, background: "rgba(148,163,184,.15)", fontSize: 12, fontWeight: 800 }}>
+                  <strong>{card.name}</strong>
+                  <span className="autopilot-stage">
                     {card.stageLabel}
                   </span>
-                  <span style={{ color: card.authoritative ? "#7dd3fc" : "#94a3b8", fontSize: 11, fontWeight: 800 }}>
+                  <span className={`autopilot-source${card.authoritative ? " authoritative" : ""}`}>
                     {card.authoritative ? "BACKEND" : "FALLBACK"}
                   </span>
                 </div>
-                <div style={{ marginTop: 6, color: "#94a3b8", fontSize: 13 }}>
+                <div className="autopilot-meta">
                   {formatStart(card.startTime)} · {card.effectiveSlots}/{card.capacity} effective slot
                 </div>
               </div>
-              <strong style={{ color: card.needsWebsite ? "#fbbf24" : "#86efac", fontSize: 13 }}>
-                {card.needsWebsite ? "CẦN WEBSITE" : "KHÔNG CẦN WEBSITE"}
+              <strong className={`autopilot-decision${card.needsWebsite ? " attention" : ""}`}>
+                {card.needsWebsite ? "Cần website" : "Zalo xử lý tiếp"}
               </strong>
             </div>
 
-            <p style={{ margin: "12px 0 0", lineHeight: 1.5 }}>{card.statusText}</p>
-            <p style={{ margin: "7px 0 0", color: "#cbd5e1", lineHeight: 1.5 }}>
+            <p className="autopilot-status">{card.statusText}</p>
+            <p className="autopilot-next">
               <strong>Bước tiếp:</strong> {card.nextStep}
             </p>
 
-            <div style={{ display: "flex", gap: 8, marginTop: 13, flexWrap: "wrap" }}>
+            <div className="autopilot-actions">
               {card.command ? (
                 <button
+                  className="button-ghost"
                   type="button"
                   onClick={() => void copyCommand(card)}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 7,
-                    border: "1px solid rgba(148,163,184,.28)",
-                    borderRadius: 10,
-                    padding: "9px 12px",
-                    background: "rgba(15,23,42,.72)",
-                    color: "#f8fafc",
-                    fontWeight: 750,
-                    cursor: "pointer",
-                  }}
                 >
                   <Copy size={15} /> {copied === card.id ? "Đã copy" : `Copy: ${card.command}`}
                 </button>
               ) : null}
               {card.needsWebsite && card.webTarget ? (
                 <button
+                  className="button-primary"
                   type="button"
                   onClick={() => scrollToTarget(card.webTarget)}
-                  style={{
-                    border: 0,
-                    borderRadius: 10,
-                    padding: "9px 12px",
-                    background: "#f59e0b",
-                    color: "#1c1917",
-                    fontWeight: 900,
-                    cursor: "pointer",
-                  }}
                 >
-                  Đi tới đúng chỗ xử lý
+                  Mở chỗ xử lý
                 </button>
               ) : null}
             </div>
 
-            <div style={{ marginTop: 10, color: "#64748b", fontSize: 11 }}>
+            <div className="autopilot-reason">
               reason: {card.reasonCode}
             </div>
           </article>
@@ -556,7 +510,7 @@ export function MatchAutopilotCenter() {
       </div>
 
       {message ? (
-        <div style={{ marginTop: 12, padding: "10px 12px", borderRadius: 10, background: "rgba(239,68,68,.1)", color: "#fecaca" }}>
+        <div className="notice notice-danger autopilot-message">
           {message}
         </div>
       ) : null}
@@ -566,10 +520,10 @@ export function MatchAutopilotCenter() {
 
 function Stat({ label, value, helper, attention = false }: { label: string; value: number; helper: string; attention?: boolean }) {
   return (
-    <div style={{ padding: 13, borderRadius: 13, background: attention ? "rgba(245,158,11,.13)" : "rgba(15,23,42,.55)", border: "1px solid rgba(148,163,184,.16)" }}>
-      <div style={{ fontSize: 25, fontWeight: 900 }}>{value}</div>
-      <div style={{ marginTop: 2, fontWeight: 800 }}>{label}</div>
-      <div style={{ marginTop: 4, color: "#94a3b8", fontSize: 12 }}>{helper}</div>
+    <div className={`autopilot-stat${attention ? " attention" : ""}`}>
+      <div className="autopilot-stat-value">{value}</div>
+      <div className="autopilot-stat-label">{label}</div>
+      <div className="autopilot-stat-helper">{helper}</div>
     </div>
   );
 }

@@ -439,7 +439,7 @@ export function MobilePublicDraftFlow() {
       <div className="screen-stack">
         <div className="screen-heading">
           <div>  
-            <h1>CLB Bóng chuyền Newbie</h1>   
+            <h1>ZYRO Volleyball Club</h1>
           </div>
           <div className="heading-icon">
             <Gift size={24} aria-hidden="true" />

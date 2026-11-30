@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Volleyball } from "lucide-react";
+import { Bot, Gift, Radio, Volleyball } from "lucide-react";
 import { AdminExceptionFocus } from "../components/AdminExceptionFocus";
 import { DbDraftFlow } from "../components/DbDraftFlow";
 import { MatchAutopilotCenter } from "../components/MatchAutopilotCenter";
@@ -48,46 +48,69 @@ export function AppHome() {
 
   return (
     <main className="app-shell">
-      {exceptionTarget?.focus !== "match-settlement" ? <header className="app-header">
-        <div className="brand-lockup">
-          <div className="brand-mark">
-            <Volleyball size={26} aria-hidden="true" />
-          </div>
-          <div>
-            <p>Nhóm của Nick</p>
-            <h1>Bóng chuyền hàng tuần UTE</h1>
-          </div>
-        </div>
-        <div className="header-meta">
-          <span>{exceptionTarget ? "Exception từ Zalo" : "Chúc mọi người chơi vui vẻ"}</span>
-        </div>
-      </header> : null}
+      <a className="skip-link" href="#main-workspace">Bỏ qua điều hướng</a>
+      {exceptionTarget?.focus !== "match-settlement" ? (
+        <header className="app-header">
+          <a className="brand-lockup" href="/" aria-label="ZYRO Draft">
+            <div className="brand-mark">
+              <Volleyball size={21} aria-hidden="true" />
+            </div>
+            <div>
+              <p>ZYRO / Draft</p>
+              <h1>Điều phối bóng chuyền</h1>
+            </div>
+          </a>
 
-      {exceptionTarget ? (
-        <AdminExceptionFocus focus={exceptionTarget.focus} sessionId={exceptionTarget.sessionId} />
-      ) : isMobileViewport ? (
-        <>
-          <MobilePublicDraftFlow />
-          <ZaloCommunityTipSettingsPanel />
-        </>
-      ) : (
-        <>
-          <MatchAutopilotCenter />
-          <div id="draft-workspace">
-            <DbDraftFlow />
+          {!exceptionTarget ? (
+            <nav className="app-nav" aria-label="Khu vực điều phối">
+              {isMobileViewport ? (
+                <a href="#club-draft"><Gift size={15} aria-hidden="true" /> Chia đội</a>
+              ) : (
+                <>
+                  <a href="#autopilot-center"><Radio size={15} aria-hidden="true" /> Tổng quan</a>
+                  <a href="#draft-workspace"><Gift size={15} aria-hidden="true" /> Chia đội</a>
+                  <a href="#auto-session-control"><Bot size={15} aria-hidden="true" /> Auto Session</a>
+                </>
+              )}
+            </nav>
+          ) : null}
+
+          <div className="header-meta">
+            <span className="status-dot" aria-hidden="true" />
+            <span>{exceptionTarget ? "Exception từ Zalo" : "Zalo + Web"}</span>
           </div>
-          <ZaloGreetingTestPanel />
-          <div id="auto-session-control">
-            <ZaloAutoSessionAdminPanel />
-          </div>
-          <ZaloCommunityTipSettingsPanel />
-          <ZaloAutoSessionOperationsPanel />
-          <ZaloAutoSessionAuditPanel />
-          <div id="bot-overbook-control">
-            <ZaloOverbookAdminPanel />
-          </div>
-        </>
-      )}
+        </header>
+      ) : null}
+
+      <div id="main-workspace" className="app-workspace">
+        {exceptionTarget ? (
+          <AdminExceptionFocus focus={exceptionTarget.focus} sessionId={exceptionTarget.sessionId} />
+        ) : isMobileViewport ? (
+          <>
+            <div id="club-draft">
+              <MobilePublicDraftFlow />
+            </div>
+            <ZaloCommunityTipSettingsPanel />
+          </>
+        ) : (
+          <>
+            <MatchAutopilotCenter />
+            <div id="draft-workspace">
+              <DbDraftFlow />
+            </div>
+            <ZaloGreetingTestPanel />
+            <div id="auto-session-control">
+              <ZaloAutoSessionAdminPanel />
+            </div>
+            <ZaloCommunityTipSettingsPanel />
+            <ZaloAutoSessionOperationsPanel />
+            <ZaloAutoSessionAuditPanel />
+            <div id="bot-overbook-control">
+              <ZaloOverbookAdminPanel />
+            </div>
+          </>
+        )}
+      </div>
     </main>
   );
 }
