@@ -68,6 +68,8 @@ https://<your-api-service>.onrender.com/api/internal/scheduler/tick
 
 Copy the public URL shown inside the Render service running ASP.NET (`Draft`/`volley-draft-api`). Use the API domain, not `volley-draft` static frontend and not `draft-zalo-bridge`. Also make sure `Zalo__WebhookUrl` uses that same API domain plus `/api/internal/zalo/events`.
 
+Both GitHub workflows derive backend health, scheduler health, and trend-music claim/progress/callback URLs from `SCHEDULER_URL`. When moving the API, update this one repository variable. Optional `ZALO_BRIDGE_HEALTH_URL` must point to the active bridge's `/health`; leave it unset if the direct bridge endpoint is unavailable (the scheduler cycle still has to pass verification). Keep the API's actual bridge and webhook configuration in sync on Render. Existing secrets must match the new API; do not replace them with guessed values.
+
 ### 3. Test Once
 
 Open **Actions > Reminder scheduler > Run workflow**. A successful run wakes the bridge and API, then the scheduler endpoint returns HTTP `202`. If a sleeping Render instance cold-starts slowly, the workflow retries health checks and the scheduler request.

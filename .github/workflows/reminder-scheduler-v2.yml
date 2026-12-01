@@ -34,8 +34,6 @@ jobs:
         env:
           SCHEDULER_URL: ${{ vars.SCHEDULER_URL }}
           SCHEDULER_KEY: ${{ secrets.SCHEDULER_KEY }}
-          SCHEDULER_HEALTH_URL: ${{ vars.SCHEDULER_HEALTH_URL }}
-          BACKEND_HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL }}
           ZALO_BRIDGE_HEALTH_URL: ${{ vars.ZALO_BRIDGE_HEALTH_URL }}
         shell: bash
         run: |
@@ -53,9 +51,9 @@ jobs:
             exit 1
           fi
 
-          backend_health_url="${BACKEND_HEALTH_URL:-${SCHEDULER_URL%/api/internal/scheduler/tick}/health}"
-          scheduler_health_url="${SCHEDULER_HEALTH_URL:-${SCHEDULER_URL%/api/internal/scheduler/tick}/health/scheduler}"
-          bridge_health_url="${ZALO_BRIDGE_HEALTH_URL:-https://draft-zalo-bridge.onrender.com/health}"
+          backend_health_url="${SCHEDULER_URL%/api/internal/scheduler/tick}/health"
+          scheduler_health_url="${SCHEDULER_URL%/api/internal/scheduler/tick}/health/scheduler"
+          bridge_health_url="$ZALO_BRIDGE_HEALTH_URL"
 
           is_render_suspended() {
             local response_file="$1"
@@ -157,18 +155,24 @@ jobs:
             return 1
           }
 
-          wait_for_health "zalo-bridge" "$bridge_health_url" &
-          bridge_health_pid=$!
+          if [ -n "$bridge_health_url" ]; then
+            wait_for_health "zalo-bridge" "$bridge_health_url" &
+            bridge_health_pid=$!
+          else
+            echo "::warning::ZALO_BRIDGE_HEALTH_URL is unset; direct bridge health probe skipped. API scheduler verification remains required."
+          fi
           wait_for_health "draft-api" "$backend_health_url" &
           backend_health_pid=$!
-          wait "$bridge_health_pid" || true
+          if [ -n "$bridge_health_url" ]; then
+            wait "$bridge_health_pid" || true
+          fi
           wait "$backend_health_pid" || true
 
           suspended_services=()
           if is_render_suspended /tmp/draft-api-health-response; then
             suspended_services+=("draft-api")
           fi
-          if is_render_suspended /tmp/zalo-bridge-health-response; then
+          if [ -n "$bridge_health_url" ] && is_render_suspended /tmp/zalo-bridge-health-response; then
             suspended_services+=("zalo-bridge")
           fi
           if [ "${#suspended_services[@]}" -gt 0 ]; then
