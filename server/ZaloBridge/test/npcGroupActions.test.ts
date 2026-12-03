@@ -110,3 +110,19 @@ test("observed history retains accepted turns and opt-in group text without cros
   now+=25*3600_000;
   assert.equal(history.read("200",24,50).length,0);
 });
+
+test("scheduled text is internal, admin-bound and requires a provider receipt",async()=>{
+  let calls=0;
+  const api={sendMessage:async(m:{msg:string},g:string,t:number)=>{
+    calls++;assert.equal(m.msg,"Scheduled test");assert.equal(g,"200");assert.equal(t,1);
+    return {message:{msgId:"12345"}};
+  }};
+  const r={...request,action:"scheduled_text" as const,args:{text:"Scheduled test"},
+    messageId:"schedule:"+"a".repeat(64)+":123456"};
+  assert.equal((await executeNpcActionWithApi(api as unknown as NpcActionApi,{...r,allowAdmin:false},undefined,3,run)).status,"rejected");
+  assert.equal((await executeNpcActionWithApi(api as unknown as NpcActionApi,{...r,messageId:"123"},undefined,3,run)).status,"rejected");
+  assert.equal(calls,0);
+  const result=await executeNpcActionWithApi(api as unknown as NpcActionApi,r,undefined,3,run);
+  assert.equal(result.receiptId,"12345");
+  assert.equal(calls,1);
+});

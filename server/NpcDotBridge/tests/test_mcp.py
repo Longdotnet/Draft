@@ -124,10 +124,13 @@ async def test_group_action_catalog_and_chain():
         assert {"react_to_message","reply_quoted","list_polls","read_poll","vote_poll",
                 "create_reminder","list_reminders","send_file","send_video","send_voice",
                 "get_group_history","create_scheduled_task","list_scheduled_tasks",
-                "cancel_scheduled_task"} <= names
+                "cancel_scheduled_task","create_scheduled_action","manage_scheduled_task"} <= names
         for name, args in [
             ("react_to_message", {"reaction":"heart"}),
             ("send_file", {"filename":"test.txt","text":"test"}),
+            ("create_scheduled_action", {"task":"Open poll","delay_seconds":120,
+                "native_action":{"type":"create_poll","question":"Sunday?","options":["Yes","No"]}}),
+            ("manage_scheduled_task", {"schedule_id":"a"*64,"operation":"pause"}),
             ("reply_quoted", {"text":"Done"}),
         ]:
             r = (await call("tools/call", {"name":name,"arguments":{"request_id":request_id,**args}})).json()["result"]
@@ -135,6 +138,9 @@ async def test_group_action_catalog_and_chain():
         assert backend.calls == [
             ("action",request_id,"react",{"reaction":"heart"}),
             ("action",request_id,"send_file",{"filename":"test.txt","text":"test"}),
+            ("action",request_id,"create_schedule",{"task":"Open poll","delay_seconds":120,
+                "repeat":"once","native_action":{"type":"create_poll","question":"Sunday?","options":["Yes","No"]}}),
+            ("action",request_id,"manage_schedule",{"schedule_id":"a"*64,"operation":"pause"}),
             ("quote",request_id,"Done")]
 
 

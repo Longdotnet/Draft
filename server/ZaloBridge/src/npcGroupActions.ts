@@ -5,7 +5,7 @@ import { npcHistoryText } from "./npcObservedHistory.js";
 import { isZaloRateLimitError, upstreamErrorCode } from "./bridgeErrors.js";
 import { isHistoryEndpointUnavailable } from "./messageHistoryLogic.js";
 
-export const npcActionKinds = ["react","quote_reply","list_polls","read_poll","vote_poll","create_reminder","list_reminders","send_file","send_video","send_voice","group_history","verify_membership"] as const;
+export const npcActionKinds = ["react","quote_reply","list_polls","read_poll","vote_poll","create_reminder","list_reminders","send_file","send_video","send_voice","group_history","verify_membership","scheduled_text"] as const;
 export type NpcActionKind = typeof npcActionKinds[number];
 export type NpcAction = {accountId:string;groupId:string;actorId:string;messageId:string;action:NpcActionKind;
   args:Record<string,unknown>;allowAdmin:boolean;deadlineUnixSeconds:number};
@@ -48,7 +48,7 @@ function logNpcReadFailure(operation:string,error:unknown){
     kind:error instanceof SyntaxError?"parse":error instanceof TypeError?"type":isHistoryEndpointUnavailable(error)?"http_404":"provider",
     code:upstreamErrorCode(error)});
 }
-const adminActions=new Set(["vote_poll","create_reminder"]);
+const adminActions=new Set(["vote_poll","create_reminder","scheduled_text"]);
 const reactionCodes:Record<string,string>={heart:"/-heart",like:"/-strong",laugh:":>",wow:":o",sad:":-((",angry:":-h",none:""};
 const repeatModes:Record<string,number>={once:0,daily:1,weekly:2,monthly:3};
 const mediaHosts=new Set(["upload.wikimedia.org","cdn.openai.com","raw.githubusercontent.com","images.ctfassets.net"]);
@@ -148,6 +148,12 @@ export async function executeNpcActionWithApi(api:NpcActionApi,request:NpcAction
   if(adminActions.has(action)&&!allowAdmin)return reject("admin_required");
   if(Date.now()>=request.deadlineUnixSeconds*1000)return reject("deadline_expired");
   if(action==="verify_membership")return keys(a,[])?{status:"ok"}:reject("invalid_args");
+  if(action==="scheduled_text"){
+    if(!/^schedule:[a-f0-9]{64}:\d+$/.test(request.messageId)||!keys(a,["text"])||!str(a.text,1800))
+      return reject("invalid_scheduled_text");
+    const result=await runMutation(()=>api.sendMessage({msg:a.text as string},groupId,1));
+    return receipt(result.message?.msgId);
+  }
   if(action==="group_history"){
     if(!allowAdmin||!keys(a,["hours","limit"])||!Number.isInteger(a.hours)||!Number.isInteger(a.limit)||
       Number(a.hours)<1||Number(a.hours)>24||Number(a.limit)<1||Number(a.limit)>50)return reject("invalid_history");

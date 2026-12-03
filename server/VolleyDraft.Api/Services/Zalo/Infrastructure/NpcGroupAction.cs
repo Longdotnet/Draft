@@ -18,8 +18,8 @@ public sealed class NpcGroupAction(
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules"];
-    private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule"];
-    private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule"];
+    private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule","manage_schedule"];
+    private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule","manage_schedule"];
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     public sealed record Receipt(string PayloadHash, string Status, string? ResultJson);
 
@@ -101,7 +101,7 @@ public sealed class NpcGroupAction(
                 result = new("rejected",Reason:"request_no_longer_authorized");
             else
             {
-                var scheduleAction=action is "create_schedule" or "cancel_schedule";
+                var scheduleAction=action is "create_schedule" or "cancel_schedule" or "manage_schedule";
                 result=scheduleAction?(schedules is null?new("unavailable"):await schedules.ExecuteAsync(job,action,request.Args,latest.Role=="super_admin",ct)):
                     await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
                     action,request.Args,latest.Role is "admin" or "super_admin",Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct);

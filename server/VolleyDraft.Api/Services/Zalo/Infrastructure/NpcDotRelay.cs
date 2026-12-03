@@ -851,6 +851,12 @@ public sealed class NpcDotSchema
                     "NextAt" BIGINT NOT NULL, "RepeatSeconds" BIGINT NOT NULL, "EndAt" BIGINT NOT NULL, "Status" TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS "IX_NpcDotScheduledTasks_StatusNext" ON "NpcDotScheduledTasks" ("Status","NextAt");
+                CREATE TABLE IF NOT EXISTS "NpcDotScheduledRuns" (
+                    "ScheduleId" TEXT NOT NULL REFERENCES "NpcDotScheduledTasks" ("Id") ON DELETE CASCADE,
+                    "DueAt" BIGINT NOT NULL, "StartedAt" BIGINT NOT NULL,
+                    "Status" TEXT NOT NULL, "ReceiptId" TEXT NULL,
+                    PRIMARY KEY ("ScheduleId","DueAt")
+                );
                 """, ct);
             initialized = true;
         }
