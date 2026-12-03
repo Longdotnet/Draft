@@ -109,6 +109,46 @@ async def subscribe(bridge, **kwargs):
     return await bridge.subscribe(subscription_params(**kwargs), bridge.owner_user_id)
 
 
+async def test_group_only_channel_and_scope_are_fenced_across_restart(settings, callback):
+    settings.group_only = True
+    bridge = DotsBridge(settings, webhook_post=callback)
+    async def submit(role, scope, actor="a", **kwargs):
+        return await bridge.send_message("hello", channel="npc-group",
+            metadata={"source": "zalo-group", "group_scope": scope,
+                      "actor_role": role, "actor_scope": actor}, **kwargs)
+    with pytest.raises(BridgeError) as exc:
+        await subscribe(bridge, channel="npc-personal")
+    assert exc.value.code == "channel_not_allowed"
+    with pytest.raises(BridgeError):
+        await bridge.send_message("private", channel="npc-personal")
+    with pytest.raises(BridgeError) as exc:
+        await submit("super_admin", "a" * 64)
+    assert exc.value.code == "no_subscription"
+    await subscribe(bridge, channel="npc-group")
+    with pytest.raises(BridgeError) as exc:
+        await submit("member", "a" * 64)
+    assert exc.value.code == "group_scope_not_allowed"
+    first = await submit("super_admin", "a" * 64)
+    second = await submit("member", "a" * 64, actor="b")
+    with pytest.raises(BridgeError) as exc:
+        await bridge.cancel_request(first["request_id"], superseded_by=second["request_id"])
+    assert exc.value.code == "group_cancel_not_allowed"
+    with pytest.raises(BridgeError) as exc:
+        await bridge.send_to_app("unbound", idempotency_key="push", channel="npc-group")
+    assert exc.value.code == "group_push_not_allowed"
+    await bridge.close()
+    bridge = DotsBridge(settings, webhook_post=callback)
+    try:
+        with pytest.raises(BridgeError) as exc:
+            await submit("super_admin", "b" * 64)
+        assert exc.value.code == "group_scope_not_allowed"
+        later = await submit("member", "a" * 64)
+        await bridge.reply_to_app(later["request_id"], "reply")
+        assert (await bridge.get_message(later["request_id"]))["reply"] == "reply"
+    finally:
+        await bridge.close()
+
+
 @pytest.mark.parametrize(
     "failure",
     [

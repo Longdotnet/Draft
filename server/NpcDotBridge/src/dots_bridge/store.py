@@ -223,6 +223,22 @@ class Store:
                 "storage_error", "Could not decrypt a stored subscription.", 500
             ) from None
 
+    async def bind_group_scope(self, scope: str, is_owner: bool) -> None:
+        """Pin an isolated group runtime to its first authorized owner turn.
+
+        Never rebind on restart, revocation, or a message from another group.
+        The scope is a hash supplied only by the authenticated Draft app API.
+        """
+        def bind(db):
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM bridge_meta WHERE key='npc_group_scope'").fetchone()
+            if row is None and is_owner:
+                db.execute("INSERT INTO bridge_meta VALUES ('npc_group_scope', ?)", (scope.encode("ascii"),))
+            elif row is None or row[0] != scope.encode("ascii"):
+                raise BridgeError("group_scope_not_allowed", "This Dot is not bound to this group.", 403)
+            db.commit()
+        await self.run(bind)
+
     async def subscription(self, subscription_id: str) -> dict | None:
         def query(db):
             row = db.execute(

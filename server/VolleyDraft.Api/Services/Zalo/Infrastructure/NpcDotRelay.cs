@@ -21,15 +21,20 @@ public sealed class NpcDotRelay(
     public async Task<bool> EnqueueAsync(NpcDotEvent incoming, CancellationToken ct)
     {
         if (!NpcDotRouting.ValidText(incoming.Text) || !NpcDotRouting.Enabled(configuration)) return false;
+        if (incoming.AdminCommand && (incoming.Scope != "group" || incoming.ImageUrl is not null ||
+            !NpcDotRouting.IsOwner(configuration, incoming.AccountId, incoming.SenderId) ||
+            !NpcDotAccess.IsCommand(incoming.Text))) return false;
         if (incoming.ImageUrl is not null && (incoming.Scope != "private" || !NpcDotRouting.ValidImageUrl(incoming.ImageUrl))) return false;
         if (!await IsConnectedAsync(incoming.AccountId, ct)) return false;
         await schema.EnsureAsync(db, ct);
         var access = await new NpcDotAccess(db, configuration).ResolveAsync(incoming, ct);
         if (access is null) return false;
         var id = NpcDotRouting.Hash(incoming.Scope, incoming.AccountId, incoming.ThreadId, incoming.SenderId, incoming.MessageId);
-        var textHash = incoming.ImageUrl is null ? NpcDotRouting.Hash(incoming.Text) : NpcDotRouting.Hash(incoming.Text, incoming.ImageUrl);
+        var textHash = incoming.AdminCommand ? NpcDotRouting.Hash("admin", incoming.Text) :
+            incoming.ImageUrl is null ? NpcDotRouting.Hash(incoming.Text) : NpcDotRouting.Hash(incoming.Text, incoming.ImageUrl);
         // Keep old text jobs readable; new photo jobs store their URL inside the encrypted payload.
-        var cipher = protector.Protect(incoming.ImageUrl is null ? incoming.Text :
+        var cipher = protector.Protect(incoming.AdminCommand ? "\0npc-admin:" + incoming.Text :
+            incoming.ImageUrl is null ? incoming.Text :
             "\0npc-photo:" + JsonSerializer.Serialize(new PhotoInput(incoming.Text, incoming.ImageUrl)));
         var now = Now;
         var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
@@ -112,14 +117,17 @@ public sealed class NpcDotRelay(
                     var result = stored.Equals("/npc ping", StringComparison.OrdinalIgnoreCase)
                         ? "NPC group pilot: OK. Quyền hiện tại: " + access!.Role +
                           ". Đã xác thực UID và nhóm nhận. Đây là kiểm tra backend; chưa gọi AI nhóm."
-                        : await accessService.ExecuteCommandAsync(job.AccountId, job.SenderId, job.Scope,
-                            job.ThreadId, job.Id, stored, ct);
+                        : stored.StartsWith("\0npc-admin:", StringComparison.Ordinal)
+                            ? await accessService.ExecuteCommandAsync(job.AccountId, job.SenderId, job.Scope,
+                                job.ThreadId, job.Id, stored[11..], ct)
+                            : "NPC đã nhận yêu cầu, nhưng Dot dành cho group chưa được kết nối. Mình không chuyển sang AI khác.";
                     job.ReplyCipher = protector.Protect(result);
                     job.TextCipher = null;
                     job.Status = "ready";
                     job.NextAt = Now;
                     job.Attempts = 0;
-                    job.LastError = null;
+                    job.LastError = stored.Equals("/npc ping", StringComparison.OrdinalIgnoreCase) ||
+                        stored.StartsWith("\0npc-admin:", StringComparison.Ordinal) ? null : "group_dot_not_configured";
                 }
                 else if (job.Scope == "private" && NpcDotAccess.IsCommand(stored))
                 {
@@ -132,11 +140,19 @@ public sealed class NpcDotRelay(
                     job.Attempts = 0;
                     job.LastError = null;
                 }
+                else if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) && GroupDeadlineReached(job))
+                    ReadyFailure(job, "dot_group_deadline", "NPC chưa nhận được phản hồi từ Dot nhóm. Mình không chuyển sang AI khác.");
                 else
                 {
                 var photo = job.Scope == "private" && stored.StartsWith("\0npc-photo:", StringComparison.Ordinal)
                     ? JsonSerializer.Deserialize<PhotoInput>(stored[11..]) : null;
                 var metadata = new Dictionary<string, string> { ["source"] = job.Scope == "group" ? "zalo-group" : "zalo-private" };
+                if (job.Scope == "group")
+                {
+                    metadata["group_scope"] = NpcDotRouting.Hash(job.AccountId, job.ThreadId);
+                    metadata["actor_role"] = access!.Role;
+                    metadata["actor_scope"] = NpcDotRouting.Hash(job.AccountId, job.ThreadId, job.SenderId);
+                }
                 if (photo is not null) metadata["image_url"] = photo.ImageUrl;
                 using var request = Request(route, HttpMethod.Post, "api/messages");
                 request.Content = JsonContent.Create(new
@@ -151,7 +167,13 @@ public sealed class NpcDotRelay(
                 using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 requestTimeout.CancelAfter(TimeSpan.FromSeconds(25));
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestTimeout.Token);
-                if (!response.IsSuccessStatusCode) Retry(job, "bridge_submit_" + (int)response.StatusCode);
+                if (!response.IsSuccessStatusCode)
+                {
+                    var code = (int)response.StatusCode;
+                    if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) && code is 401 or 403 or 404 or 409 or 422)
+                        ReadyFailure(job, "bridge_submit_" + code, "NPC chưa thể kết nối Dot nhóm. Mình không chuyển sang AI khác.");
+                    else Retry(job, "bridge_submit_" + code);
+                }
                 else
                 {
                     var value = await ReadResponseAsync(response, requestTimeout.Token);
@@ -168,19 +190,31 @@ public sealed class NpcDotRelay(
             }
             else if (job.Status == "waiting")
             {
+                if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) && GroupDeadlineReached(job))
+                    ReadyFailure(job, "dot_group_deadline", "NPC chưa nhận được phản hồi từ Dot nhóm. Mình không chuyển sang AI khác.");
+                else
+                {
                 using var request = Request(route, HttpMethod.Get, "api/messages/" + Uri.EscapeDataString(job.RequestId!));
                 using var client = clients.CreateClient("NpcDotBridge");
                 using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 requestTimeout.CancelAfter(TimeSpan.FromSeconds(25));
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestTimeout.Token);
-                if (!response.IsSuccessStatusCode) Retry(job, "bridge_poll_" + (int)response.StatusCode);
+                if (!response.IsSuccessStatusCode)
+                {
+                    var code = (int)response.StatusCode;
+                    if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) && code is 401 or 403 or 404 or 409 or 422)
+                        ReadyFailure(job, "bridge_poll_" + code, "NPC không thể đọc phản hồi của Dot nhóm. Mình không chuyển sang AI khác.");
+                    else Retry(job, "bridge_poll_" + code);
+                }
                 else
                 {
                     var value = await ReadResponseAsync(response, requestTimeout.Token);
                     ValidateResponse(value, route, job.RequestId);
                     var replyStatus = value.GetProperty("reply_status").GetString();
                     var deliveryStatus = value.GetProperty("delivery_status").GetString();
-                    if (replyStatus == "replied")
+                    if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) && GroupDeadlineReached(job))
+                        ReadyFailure(job, "dot_group_deadline", "NPC chưa nhận được phản hồi từ Dot nhóm. Mình không chuyển sang AI khác.");
+                    else if (replyStatus == "replied")
                     {
                         var reply = value.GetProperty("reply").GetString();
                         if (string.IsNullOrWhiteSpace(reply) || reply.Length > (job.Scope == "private" ? 250000 : 64000))
@@ -200,7 +234,12 @@ public sealed class NpcDotRelay(
                         }
                     }
                     else if (replyStatus is "expired" or "cancelled" || deliveryStatus is "failed" or "cancelled")
-                        Finish(job, "failed", "dot_request_inactive");
+                    {
+                        if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) &&
+                            replyStatus != "cancelled" && deliveryStatus != "cancelled")
+                            ReadyFailure(job, "dot_request_inactive", "Dot nhóm không hoàn thành yêu cầu. Mình không chuyển sang AI khác.");
+                        else Finish(job, "failed", "dot_request_inactive");
+                    }
                     else
                     {
                         job.NextAt = Now + 5;
@@ -211,12 +250,13 @@ public sealed class NpcDotRelay(
                             await TrySendNoticeAsync(job, route, token, ct);
                     }
                 }
+                }
             }
             else
             {
                 var reply = protector.Unprotect(job.ReplyCipher!);
                 var parts = SplitNpcReply(reply, job.Scope == "private");
-                if (job.ReplyPart >= parts.Count) Finish(job, "done", null);
+                if (job.ReplyPart >= parts.Count) Finish(job, "done", job.LastError);
                 else
                 {
                     // Commit the send intent before invoking the provider. The job is
@@ -250,7 +290,7 @@ public sealed class NpcDotRelay(
                         if (part.StickerReaction is not null) Trace(job.Id, job.RequestId, "zalo_sticker_delivered");
                         if (part.ImageSource is not null)
                             Trace(job.Id, job.RequestId, sent.ImageDelivered == true ? "zalo_image_delivered" : "zalo_image_fallback_or_unverified");
-                        if (job.ReplyPart >= parts.Count) Finish(job, "done", null);
+                        if (job.ReplyPart >= parts.Count) Finish(job, "done", job.LastError);
                         else { job.Status = "ready"; job.NextAt = Now; }
                     }
                 }
@@ -263,6 +303,10 @@ public sealed class NpcDotRelay(
             else Retry(job, "bridge_or_storage_unavailable");
             logger.LogWarning("NPC Dot job {JobId} encountered {FailureCode}", job.Id, job.LastError);
         }
+
+        if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) &&
+            job.Status is "queued" or "waiting")
+            job.NextAt = Math.Min(job.NextAt, job.CreatedAt + GroupDeadlineSeconds);
 
         var saved = await db.NpcDotJobs.Where(x => x.Id == job.Id && x.LeaseToken == token)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, job.Status)
@@ -385,6 +429,20 @@ public sealed class NpcDotRelay(
         job.Attempts++;
         job.LastError = reason;
         job.NextAt = Now + Math.Min(120, 1 << Math.Min(job.Attempts, 7));
+    }
+
+    private int GroupDeadlineSeconds => Math.Clamp(configuration.GetValue("NpcDot:GroupDeadlineSeconds", 180), 30, 1800);
+    private bool GroupDeadlineReached(NpcDotJob job) => Now - job.CreatedAt >= GroupDeadlineSeconds;
+
+    private void ReadyFailure(NpcDotJob job, string reason, string message)
+    {
+        job.TextCipher = null;
+        job.ReplyCipher = protector.Protect(message);
+        job.Status = "ready";
+        job.NextAt = Now;
+        job.Attempts = 0;
+        job.LastError = reason;
+        Trace(job.Id, job.RequestId, "strict_dot_unavailable");
     }
 
     private static void Finish(NpcDotJob job, string status, string? error)

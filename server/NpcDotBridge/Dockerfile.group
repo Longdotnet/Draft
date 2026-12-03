@@ -1,0 +1,8 @@
+FROM python:3.13-slim
+WORKDIR /app
+COPY pyproject.toml constraints.txt README.md LICENSE ./
+COPY src ./src
+RUN pip install --no-cache-dir -c constraints.txt .
+ENV NPC_DOT_PROFILE=group PYTHONUNBUFFERED=1
+USER 65534:65534
+CMD ["python", "-m", "dots_bridge.cloud_host"]

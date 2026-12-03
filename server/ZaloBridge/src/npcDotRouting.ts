@@ -9,6 +9,7 @@ export type NpcDotEvent = {
   messageId: string;
   text: string;
   imageUrl?: string;
+  adminCommand?: boolean;
 };
 
 export function npcDotSettings(env: NodeJS.ProcessEnv = process.env) {
@@ -18,6 +19,7 @@ export function npcDotSettings(env: NodeJS.ProcessEnv = process.env) {
     ownerId: normalizeMemberId(env.NPC_DOT_OWNER_ID),
     groupEnabled: env.NPC_DOT_GROUP_ENABLED === "true",
     dynamicAccess: env.NPC_DOT_DYNAMIC_ACCESS !== "false",
+    strictGroup: env.NPC_DOT_STRICT_GROUP !== "false",
     groupPilotEnabled: env.NPC_DOT_GROUP_PILOT_ENABLED !== "false",
     groupIds: new Set((env.NPC_DOT_GROUP_IDS ?? "").split(",").map(normalizeId).filter(Boolean)),
   };
@@ -28,31 +30,53 @@ type Candidate = {
   messageId: string; content: unknown; isSelf: boolean; msgType?: string;
   kind: "private" | "group" | "other"; trackedGroup: boolean;
   mentionedBot?: boolean;
+  repliesToBot?: boolean;
   mentions?: Array<{ uid: string; pos: number; len: number }>;
 };
 
 // Only native mention metadata can select a grant target in a group.
 export function groupAdminCommand(text: string, candidate: Candidate): string | null {
-  const mentions = (candidate.mentions ?? []).filter(m =>
-    m.uid !== candidate.botId && m.uid !== candidate.senderId &&
-    /^[1-9]\d{0,159}$/.test(m.uid) && Number.isInteger(m.pos) && Number.isInteger(m.len) &&
-    m.pos >= 0 && m.len > 0 && m.pos + m.len <= text.length && text[m.pos] === "@");
+  const spans = (candidate.mentions ?? []).filter(m =>
+    Number.isInteger(m.pos) && Number.isInteger(m.len) &&
+    m.pos >= 0 && m.len > 1 && m.pos + m.len <= text.length && text[m.pos] === "@")
+    .sort((a,b) => a.pos-b.pos);
+  if (spans.some((m,i) => {
+    const previous = spans[i-1];
+    return previous !== undefined && m.pos < previous.pos + previous.len;
+  })) return null;
+  const mentions = spans.filter(m => m.uid !== candidate.botId && m.uid !== candidate.senderId &&
+    /^[1-9]\d{0,159}$/.test(m.uid));
   const targets = [...new Set(mentions.map(m => m.uid))];
+  if (!/^\s*(?:\/npc\s+|(?:npc|bott)(?:\s|[,:!?]|$))/iu.test(text) &&
+      !spans.some(m => m.uid === candidate.botId)) return null;
   // Remove all actual mention spans before matching the command, including @NPC.
   let phrase = text;
-  for (const m of [...(candidate.mentions ?? [])].sort((a,b) => b.pos-a.pos)) {
+  for (const m of [...spans].reverse()) {
     if (Number.isInteger(m.pos) && Number.isInteger(m.len) && m.pos >= 0 && m.len > 0 &&
         m.pos + m.len <= phrase.length && phrase[m.pos] === "@")
       phrase = phrase.slice(0,m.pos) + " " + phrase.slice(m.pos+m.len);
   }
   phrase = phrase.normalize("NFC").trim().toLowerCase().replace(/\s+/g," ")
-    .replace(/^npc\s*(?:ơi)?[,:]?\s*/u,"").replace(/[.!?]+$/u,"").trim();
-  if (/^(?:ai đang có quyền|danh sách quyền|liệt kê quyền|\/npc permissions)$/u.test(phrase))
+    .replace(/^(?:\/npc\s+|(?:npc|bott)(?:\s+ơi)?[,:]?\s+)/u,"").replace(/[.!?]+$/u,"").trim();
+  if (/^(?:ai đang có quyền|danh sách quyền|liệt kê quyền|permissions)$/u.test(phrase))
     return "/npc permissions";
   const grant = /^cấp quyền(?:\s+(admin|member))?(?:\s+cho)?$/u.exec(phrase);
   const revoke = /^thu hồi(?: toàn bộ)? quyền(?:\s+cho|\s+của)?$/u.test(phrase);
+  if (targets.length === 0 && /^(?:cấp quyền(?:\s+(?:admin|member))?(?:\s+cho)?|thu hồi(?: toàn bộ)? quyền(?:\s+cho|\s+của)?)(?:\s+(?:tui|tôi|mình))?$/u.test(phrase))
+    return /(?:tui|tôi|mình)$/u.test(phrase) ? "/npc self" :
+      spans.some(m => m.uid === candidate.botId) ? "/npc bot" : "/npc help";
   if ((!grant && !revoke) || targets.length === 0 || targets.length > 20) return null;
   return revoke ? "/npc revoke " + targets.join(",") : "/npc grant " + targets.join(",") + " " + (grant?.[1] ?? "member");
+}
+
+// Strict routing is opt-in per conversation turn, not ambient interception.
+// A rejected NPC request must not fall through into legacy AI.
+export function consumesNpcCandidate(event: NpcDotEvent, accepted: boolean, config = npcDotSettings()): boolean {
+  return accepted || (event.scope === "group" && config.dynamicAccess && config.strictGroup);
+}
+
+function naturalInvocation(text: string): boolean {
+  return /^(?:npc|bott)(?:\s+ơi(?=\s|[,:!?]|$)|[,:!?](?=\s|$)|$)/iu.test(text);
 }
 
 // Only Zalo's photo CDN, not arbitrary web links, can enter the image reader.
@@ -76,6 +100,7 @@ export function selectNpcDotEvent(
   let scope: NpcDotScope;
   let text: string;
   let imageUrl: string | undefined;
+  let trustedAdminCommand = false;
   if (candidate.kind === "private") {
     if (!config.ownerId || senderId !== config.ownerId || threadId !== config.ownerId) return null;
     if (typeof content === "string") text = content.trim();
@@ -108,21 +133,26 @@ export function selectNpcDotEvent(
       ? groupAdminCommand(content, candidate) : null;
     text = content.trim();
     const pilot = config.dynamicAccess && config.groupPilotEnabled && /^\/npc ping$/iu.test(text);
-    if (adminCommand) text = adminCommand;
+    if (adminCommand) {
+      text = adminCommand;
+      trustedAdminCommand = true;
+    }
     else if (pilot) text = "/npc ping";
     else {
-      if (!config.groupEnabled || (!config.dynamicAccess && (!candidate.trackedGroup || !config.groupIds.has(threadId)))) return null;
+      const strict = config.dynamicAccess && config.strictGroup;
+      if ((!strict && !config.groupEnabled) || (!config.dynamicAccess && (!candidate.trackedGroup || !config.groupIds.has(threadId)))) return null;
       // Explicitly opt in per turn. Do not steal existing volleyball commands or
       // forward ambient conversation. A group Dot must be isolated from personal memory.
-      const command = /^\/dot\s+([\s\S]+)$/iu.exec(text);
+      const command = (strict ? /^\/(?:dot|npc)\s+([\s\S]+)$/iu : /^\/dot\s+([\s\S]+)$/iu).exec(text);
       if (command?.[1]) text = command[1].trim();
-      else if (!config.dynamicAccess || !candidate.mentionedBot) return null;
+      else if (!config.dynamicAccess || !(candidate.mentionedBot || (strict && (candidate.repliesToBot || naturalInvocation(text))))) return null;
     }
     // Draft checks the sender UID against the live ACL before forwarding to the Dot.
     scope = "group";
   } else return null;
   if (!text || text.length > 16000 || text.includes("\0")) return null;
-  return { scope, accountId, threadId, senderId, messageId, text, ...(imageUrl ? { imageUrl } : {}) };
+  return { scope, accountId, threadId, senderId, messageId, text, ...(imageUrl ? { imageUrl } : {}),
+    ...(trustedAdminCommand ? { adminCommand: true } : {}) };
 }
 
 export function isNpcPrivateTarget(accountId: string, threadId: string, config = npcDotSettings()): boolean {

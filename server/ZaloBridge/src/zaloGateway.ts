@@ -15,7 +15,7 @@ import {
 } from "./listenerReplacement.js";
 import { wrapProviderReadApi } from "./providerApiBoundary.js";
 import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
-import { isNpcPrivateTarget, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
+import { consumesNpcCandidate, isNpcPrivateTarget, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
 import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
 import type {
   BridgeBoardPage,
@@ -548,6 +548,7 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
     kind: message.type === ThreadType.User ? "private" : message.type === ThreadType.Group ? "group" : "other",
     trackedGroup: listener.groupIds.has(normalizeId(message.threadId)),
     mentionedBot: normalizeMentions(message.data.mentions).some(mention => mention.uid === listener.botId),
+    repliesToBot: normalizeMessageQuote(message.data.quote)?.senderId === listener.botId,
     mentions: normalizeMentions(message.data.mentions),
   });
   if (dotEvent) {
@@ -561,7 +562,7 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
       if (!url.pathname.endsWith("/dot-events")) throw new Error("Invalid NPC event endpoint");
       const accepted = await postWebhook(listener, dotEvent, url.toString());
       npcDotInboundGate.commit(reservation);
-      if (accepted) return;
+      if (consumesNpcCandidate(dotEvent, accepted)) return;
     } catch (error) {
       npcDotInboundGate.release(reservation);
       throw error;

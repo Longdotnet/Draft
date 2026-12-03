@@ -210,6 +210,8 @@ class DotsBridge:
             raise BridgeError(
                 "invalid_channel", "channel must contain 1–128 letters, digits, dots or hyphens."
             )
+        if self.settings.group_only and channel != "npc-group":
+            raise BridgeError("channel_not_allowed", "This bridge accepts only npc-group.", 403)
         try:
             validate_url(delivery["url"])
         except ValueError:
@@ -339,6 +341,13 @@ class DotsBridge:
 
     async def submit(self, message: MessageInput) -> dict:
         await self.initialize()
+        if self.settings.group_only:
+            scope = message.metadata.get("group_scope")
+            role = message.metadata.get("actor_role")
+            if (message.channel != "npc-group" or message.metadata.get("source") != "zalo-group"
+                    or not isinstance(scope, str) or not re.fullmatch(r"[a-f0-9]{64}", scope)
+                    or role not in ("super_admin", "admin", "member") or "image_url" in message.metadata):
+                raise BridgeError("group_input_not_allowed", "Expected an authorized group text request.", 403)
         try:
             canonical = json.dumps(
                 message.model_dump(exclude={"idempotency_key"}),
@@ -372,6 +381,8 @@ class DotsBridge:
             raise BridgeError(
                 "subscription_required", "Multiple dots match; supply subscription_id.", 409
             )
+        if self.settings.group_only:
+            await self.store.bind_group_scope(scope, role == "super_admin")
         now = time.time()
         request_id, event_id = "req_" + uuid4().hex, "evt_" + uuid4().hex
         event_metadata = message.metadata
@@ -567,6 +578,12 @@ class DotsBridge:
                 422,
             ) from None
         await self.initialize()
+        if self.settings.group_only:
+            old = await self.get_message(cancellation.request_id)
+            new = await self.get_message(cancellation.superseded_by)
+            actor = old["metadata"].get("actor_scope")
+            if not actor or actor != new["metadata"].get("actor_scope"):
+                raise BridgeError("group_cancel_not_allowed", "Cannot cancel another member's request.", 403)
         result = await self.store.cancel_request(
             cancellation.request_id, superseded_by=cancellation.superseded_by
         )
@@ -583,6 +600,8 @@ class DotsBridge:
         metadata: dict | None = None,
     ) -> dict:
         """Persist a dots push message independently of request/reply state."""
+        if self.settings.group_only:
+            raise BridgeError("group_push_not_allowed", "Group delivery requires a request-bound reply.", 403)
         try:
             message = PushInput(
                 text=text,

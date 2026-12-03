@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace VolleyDraft.Api.Services;
 
 public sealed record NpcDotEvent(string Scope, string AccountId, string ThreadId, string SenderId,
-    string MessageId, string Text, string? ImageUrl = null);
+    string MessageId, string Text, string? ImageUrl = null, bool AdminCommand = false);
 
 public sealed record NpcDotRoute(Uri BaseUrl, string ApiKey, string Channel, string SubscriptionId)
 {
@@ -16,6 +16,8 @@ public static class NpcDotRouting
 {
     public static bool Enabled(IConfiguration configuration) => configuration.GetValue("NpcDot:Enabled", false);
     public static bool DynamicAccess(IConfiguration configuration) => configuration.GetValue("NpcDot:DynamicAccess", true);
+    public static bool StrictGroup(IConfiguration configuration) =>
+        DynamicAccess(configuration) && configuration.GetValue("NpcDot:StrictGroup", true);
     public static bool GroupPilotEnabled(IConfiguration configuration) =>
         DynamicAccess(configuration) && configuration.GetValue("NpcDot:GroupPilotEnabled", true);
     public const string LocalGroupChannel = "npc-group-local";
@@ -47,16 +49,17 @@ public static class NpcDotRouting
             if (!groups.Contains(incoming.ThreadId, StringComparer.Ordinal)) return null;
         }
         if (GroupPilotEnabled(configuration) && (incoming.Text.Equals("/npc ping", StringComparison.OrdinalIgnoreCase) ||
-            IsOwner(configuration, incoming.AccountId, incoming.SenderId) && NpcDotAccess.IsCommand(incoming.Text)))
+            incoming.AdminCommand && IsOwner(configuration, incoming.AccountId, incoming.SenderId) && NpcDotAccess.IsCommand(incoming.Text)))
             return LocalGroupRoute;
-        if (!configuration.GetValue("NpcDot:GroupEnabled", false)) return null;
+        if (incoming.AdminCommand) return null;
+        if (!configuration.GetValue("NpcDot:GroupEnabled", false)) return StrictGroup(configuration) ? LocalGroupRoute : null;
         var personal = ReadRoute(configuration, "Personal", "npc-personal");
         var group = ReadRoute(configuration, "Group", "npc-group");
         // Use a separately provisioned, group-only Dot and credential. Channel names
         // alone are not a security boundary for a Dot's personal memory.
         return personal is not null && group is not null &&
             personal.BaseUrl != group.BaseUrl && personal.ApiKey != group.ApiKey &&
-            personal.SubscriptionId != group.SubscriptionId ? group : null;
+            personal.SubscriptionId != group.SubscriptionId ? group : StrictGroup(configuration) ? LocalGroupRoute : null;
     }
 
     public static bool ValidText(string? text) => !string.IsNullOrWhiteSpace(text) && text.Length <= 16000 && !text.Contains('\0');

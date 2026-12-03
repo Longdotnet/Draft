@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isNpcPrivateTarget, npcDotSettings, selectNpcDotEvent } from "../src/npcDotRouting.js";
+import { consumesNpcCandidate, isNpcPrivateTarget, npcDotSettings, selectNpcDotEvent } from "../src/npcDotRouting.js";
 
 const config = npcDotSettings({
   NPC_DOT_ENABLED: "true", NPC_DOT_ACCOUNT_ID: "bot-account",
   NPC_DOT_OWNER_ID: "owner", NPC_DOT_GROUP_ENABLED: "true", NPC_DOT_GROUP_IDS: "allowed",
   NPC_DOT_DYNAMIC_ACCESS: "false",
+  NPC_DOT_STRICT_GROUP: "false",
 });
 
 test("private owner photo preserves caption and original CDN URL; strangers and groups cannot forward photos", () => {
@@ -77,13 +78,50 @@ test("owner grants and revokes through real Zalo mentions in the current group",
   const mentions = [{ uid: "123456", pos: content.indexOf("@Pin"), len: 4 },
     { uid: "654321", pos: content.indexOf("@Long"), len: 5 }];
   assert.equal(selectNpcDotEvent({ ...group, content, mentions }, pilot)?.text, "/npc grant 123456,654321 admin");
+  assert.equal(selectNpcDotEvent({ ...group, content, mentions }, pilot)?.adminCommand, true);
   assert.equal(selectNpcDotEvent({ ...group, content }, pilot), null);
   assert.equal(selectNpcDotEvent({ ...group, content, mentions, senderId: "stranger" }, pilot), null);
   const revoke = "NPC ơi, thu hồi quyền @Pin";
   assert.equal(selectNpcDotEvent({ ...group, content: revoke, mentions: [{uid:"123456",pos:revoke.indexOf("@Pin"),len:4}] }, pilot)?.text, "/npc revoke 123456");
   assert.equal(selectNpcDotEvent({ ...group, content: "NPC ơi, ai đang có quyền?" }, pilot)?.text, "/npc permissions");
   const spoof = "NPC ơi, cấp quyền cho @Pin";
-  assert.equal(selectNpcDotEvent({ ...group, content: spoof, mentions: [{uid:"0",pos:spoof.indexOf("@Pin"),len:4}] }, pilot)?.text, undefined);
+  assert.equal(selectNpcDotEvent({ ...group, content: spoof, mentions: [{uid:"0",pos:spoof.indexOf("@Pin"),len:4}] }, pilot)?.text, "/npc help");
+});
+
+test("strict group owns explicit NPC turns even without a configured group Dot", () => {
+  const strict = { ...config, dynamicAccess: true, strictGroup: true, groupEnabled: false };
+  const group = { ...dm, kind: "group" as const, threadId: "new-group", senderId: "member", trackedGroup: false };
+  for (const changes of [
+    {content:"/dot hello"}, {content:"/npc hello"}, {content:"Bott ơi, alo"},
+    {content:"NPC ơi, hello"}, {content:"@Bott alo", mentionedBot:true},
+    {content:"Hỏi tiếp nhé", repliesToBot:true}
+  ]) {
+    const selected = selectNpcDotEvent({...group,...changes}, strict);
+    assert.ok(selected);
+    assert.equal(consumesNpcCandidate(selected, false, strict), true);
+    assert.equal(consumesNpcCandidate(selected, true, strict), true);
+    assert.equal(selected.adminCommand, undefined);
+  }
+  assert.equal(selectNpcDotEvent({...group, content:"Long ơi, Bott nói gì vậy?"}, strict), null);
+  assert.equal(selectNpcDotEvent({...group, content:"hello"}, strict), null);
+  const raw = selectNpcDotEvent({...group, senderId:"owner", content:"/dot /npc grant 123456 admin"}, strict);
+  assert.equal(raw?.adminCommand, undefined);
+  // Check exact native mention positions instead of accepting a raw UID in text.
+  const content = "/npc cấp quyền cho @Pin";
+  const actual = selectNpcDotEvent({...group, senderId:"owner", content,
+    mentions:[{uid:"123456",pos:content.indexOf("@Pin"),len:4}]},strict);
+  assert.equal(actual?.adminCommand,true);
+  assert.equal(actual?.text,"/npc grant 123456 member");
+  assert.equal(selectNpcDotEvent({...group, senderId:"owner",content:"/npc cấp quyền admin cho tui"},strict)?.text,"/npc self");
+  const botGrant = "/npc cấp quyền @Bott";
+  assert.equal(selectNpcDotEvent({...group, senderId:"owner",content:botGrant,
+    mentions:[{uid:"bot",pos:botGrant.indexOf("@Bott"),len:5}]},strict)?.text,"/npc bot");
+  assert.equal(selectNpcDotEvent({...group, senderId:"owner",content:"cấp quyền cho @Pin",
+    mentions:[{uid:"123456",pos:14,len:4}]},strict),null);
+  const malformed = selectNpcDotEvent({...group, senderId:"owner",content,
+    mentions:[{uid:"123456",pos:content.indexOf("@Pin"),len:4},{uid:"987654",pos:content.indexOf("@Pin"),len:4}]},strict);
+  assert.equal(malformed?.adminCommand,undefined);
+  assert.equal(consumesNpcCandidate(raw!, false, {...strict,strictGroup:false}),false);
 });
 
 test("owner link preview retains URL and text without routing arbitrary attachments", () => {

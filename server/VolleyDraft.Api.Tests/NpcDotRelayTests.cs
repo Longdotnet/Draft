@@ -243,6 +243,7 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         var values = Settings();
         values["NpcDot:DynamicAccess"] = "true";
         values["NpcDot:GroupEnabled"] = "false";
+        values["NpcDot:StrictGroup"] = "false";
         var config = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
         await using var db = new VolleyDraftDbContext(options);
         await db.Database.EnsureCreatedAsync(ct);
@@ -290,19 +291,114 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         Assert.Equal(0, remoteCalls);
         Assert.Equal(1, await db.NpcDotJobs.CountAsync(x => x.Status == "failed", ct));
         Assert.Contains("123456: admin", await access.ExecuteCommandAsync("bot", "owner", "private", "owner", "list1", "/npc permissions", ct));
-        Assert.True(await relay.EnqueueAsync(member with { SenderId = "owner", MessageId = "g1", Text = "/npc grant 234567,345678 member" }, ct));
+        Assert.True(await relay.EnqueueAsync(member with { SenderId = "owner", MessageId = "g1", Text = "/npc grant 234567,345678 member", AdminCommand = true }, ct));
         Assert.True(await relay.RunOneAsync(ct));
         Assert.True(await relay.RunOneAsync(ct));
         Assert.Contains("234567, 345678", sent.Last());
         Assert.NotNull(await access.ResolveAsync(member with { SenderId = "234567" }, ct));
         Assert.False(await relay.EnqueueAsync(member with { MessageId = "fake-grant", Text = "/npc grant 456789 admin" }, ct));
-        Assert.True(await relay.EnqueueAsync(member with { SenderId = "owner", MessageId = "g2", Text = "/npc revoke 234567,345678" }, ct));
+        Assert.True(await relay.EnqueueAsync(member with { SenderId = "owner", MessageId = "g2", Text = "/npc revoke 234567,345678", AdminCommand = true }, ct));
         Assert.True(await relay.RunOneAsync(ct));
         Assert.True(await relay.RunOneAsync(ct));
         Assert.Null(await access.ResolveAsync(member with { SenderId = "234567" }, ct));
         Assert.Null(await access.ResolveAsync(member with { SenderId = "345678" }, ct));
         await using var reopened = new VolleyDraftDbContext(options);
         Assert.NotNull(await new NpcDotAccess(reopened, config).ResolveAsync(member, ct));
+    }
+
+    [Theory]
+    [InlineData(false,false)]
+    [InlineData(true,false)]
+    [InlineData(true,true)]
+    public async Task Strict_group_never_calls_legacy_or_personal_and_handles_unavailability(bool groupReady, bool remoteFails)
+    {
+        var ct = CancellationToken.None;
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        var options = new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options;
+        var values = Settings();
+        values["NpcDot:DynamicAccess"] = "true";
+        values["NpcDot:StrictGroup"] = "true";
+        values["NpcDot:GroupEnabled"] = groupReady ? "true" : "false";
+        var config = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        await using var db = new VolleyDraftDbContext(options);
+        await db.Database.EnsureCreatedAsync(ct);
+        db.Users.Add(new User { Id = "admin", Email = "strict@example.test" });
+        db.ZaloConnections.Add(new ZaloConnection { AdminUserId = "admin", AccountZaloId = "bot" });
+        await db.SaveChangesAsync(ct);
+        var schema = new NpcDotSchema();
+        await schema.EnsureAsync(db, ct);
+        var access = new NpcDotAccess(db, config);
+        var sent = new List<string>();
+        var remoteCalls = 0;
+        var remote = new DelegateHandler(async request =>
+        {
+            remoteCalls++;
+            Assert.Equal("group.example", request.RequestUri!.Host);
+            Assert.Equal(new string('g',32), request.Headers.Authorization?.Parameter);
+            if (request.Method == HttpMethod.Post)
+            {
+                var body = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+                Assert.Equal("npc-group", body.GetProperty("channel").GetString());
+                var metadata = body.GetProperty("metadata");
+                Assert.Equal("super_admin", metadata.GetProperty("actor_role").GetString());
+                Assert.Equal(NpcDotRouting.Hash("bot", "other-group"), metadata.GetProperty("group_scope").GetString());
+                Assert.Equal(NpcDotRouting.Hash("bot", "other-group", "owner"), metadata.GetProperty("actor_scope").GetString());
+                if (remoteFails) return new HttpResponseMessage(HttpStatusCode.Conflict);
+                return Json(new { request_id = "req_group", channel = "npc-group", subscription_id = "sub_group" });
+            }
+            return Json(new { request_id = "req_group", channel = "npc-group", subscription_id = "sub_group",
+                reply_status = "replied", delivery_status = "accepted", reply = "Hello from group Dot" });
+        });
+        using var provider = new HttpClient(new DelegateHandler(async request =>
+        {
+            Assert.Equal("/v1/group-messages", request.RequestUri!.AbsolutePath);
+            var body = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+            Assert.Equal("other-group", body.GetProperty("groupId").GetString());
+            sent.Add(body.GetProperty("message").GetString()!);
+            return Json(new { sent = true, mock = false, messageId = "receipt-" + sent.Count });
+        })) { BaseAddress = new Uri("http://localhost:3000/") };
+        var relay = new NpcDotRelay(db, config, new ZaloCredentialProtector(config), new Factory(remote),
+            new ZaloBridgeClient(provider), schema, new NpcDotWake(), NullLogger<NpcDotRelay>.Instance);
+        var input = new NpcDotEvent("group","bot","other-group","owner","strict-1","hello");
+        Assert.False(await relay.EnqueueAsync(input with { SenderId = "stranger" }, ct));
+        Assert.True(await relay.EnqueueAsync(input, ct));
+        Assert.True(await relay.EnqueueAsync(input, ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        if (groupReady && !remoteFails) Assert.True(await relay.RunOneAsync(ct));
+        Assert.False(await relay.RunOneAsync(ct));
+        Assert.Equal(groupReady ? remoteFails ? 1 : 2 : 0, remoteCalls);
+        if (groupReady && !remoteFails) Assert.Equal("Hello from group Dot", Assert.Single(sent));
+        else Assert.Contains("không chuyển sang AI khác", Assert.Single(sent));
+        Assert.False(await relay.EnqueueAsync(input with { SenderId = "stranger", AdminCommand = true, Text = "/npc grant 123456 admin" }, ct));
+        if (!groupReady)
+        {
+            Assert.True(await relay.EnqueueAsync(input with { MessageId = "raw-grant", Text = "/npc grant 123456 admin" }, ct));
+            Assert.True(await relay.RunOneAsync(ct));
+            Assert.True(await relay.RunOneAsync(ct));
+            Assert.Null(await access.ResolveAsync(input with { SenderId = "123456" }, ct));
+            Assert.Contains("không chuyển sang AI khác", sent.Last());
+        }
+        if (groupReady && !remoteFails)
+        {
+            // Expire a submitted request before its next poll; no late reply
+            // may be delivered and the durable failure reason must survive.
+            Assert.True(await relay.EnqueueAsync(input with { MessageId = "deadline" }, ct));
+            Assert.True(await relay.RunOneAsync(ct));
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            await db.NpcDotJobs.Where(x => x.MessageId == "deadline")
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.CreatedAt, now - 181)
+                    .SetProperty(x => x.NextAt, now), ct);
+            var beforePoll = remoteCalls;
+            Assert.True(await relay.RunOneAsync(ct));
+            Assert.True(await relay.RunOneAsync(ct));
+            Assert.Equal(beforePoll, remoteCalls);
+            Assert.Contains("không chuyển sang AI khác", sent.Last());
+            Assert.Equal("dot_group_deadline", await db.NpcDotJobs.AsNoTracking()
+                .Where(x => x.MessageId == "deadline").Select(x => x.LastError).SingleAsync(ct));
+        }
+        Assert.Equal(0, await db.Database.SqlQuery<int>($"SELECT COUNT(*) AS \"Value\" FROM \"NpcDotGrants\"").SingleAsync(ct));
     }
 
     [Theory]

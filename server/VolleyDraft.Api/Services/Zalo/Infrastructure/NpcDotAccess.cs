@@ -41,6 +41,12 @@ public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configu
             !NpcDotRouting.IsOwner(configuration, accountId, senderId))
             return "Không có quyền quản trị NPC.";
         var fields = text.Split(' ', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length == 2 && fields[1].Equals("self", StringComparison.OrdinalIgnoreCase))
+            return "Bạn đã là Super Admin duy nhất của NPC. Không cần tự cấp quyền.";
+        if (fields.Length == 2 && fields[1].Equals("help", StringComparison.OrdinalIgnoreCase))
+            return "Bạn hãy tag trực tiếp người cần cấp hoặc thu hồi quyền trong group nhé.";
+        if (fields.Length == 2 && fields[1].Equals("bot", StringComparison.OrdinalIgnoreCase))
+            return "Bott là tài khoản NPC, không cần cấp quyền như một thành viên.";
         if (fields.Length == 2 && fields[1].Equals("permissions", StringComparison.OrdinalIgnoreCase))
         {
             var grants = await db.Database.SqlQuery<Grant>($"""

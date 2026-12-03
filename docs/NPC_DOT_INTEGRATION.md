@@ -118,7 +118,9 @@ NpcDot__Personal__BaseUrl=http://127.0.0.1:8765
 NpcDot__Personal__ApiKey=<secret>
 NpcDot__Personal__SubscriptionId=<verified subscription>
 NpcDot__GroupEnabled=false
-NpcDot__GroupIds=<comma-separated approved group IDs>
+NpcDot__DynamicAccess=true
+NpcDot__StrictGroup=true
+NpcDot__GroupIds=<legacy static mode only>
 NpcDot__Group__BaseUrl=<independent group-only bridge URL>
 NpcDot__Group__ApiKey=<independent secret>
 NpcDot__Group__SubscriptionId=<independent subscription>
@@ -131,7 +133,9 @@ NPC_DOT_ENABLED=false
 NPC_DOT_ACCOUNT_ID=<same account UID>
 NPC_DOT_OWNER_ID=<same owner UID>
 NPC_DOT_GROUP_ENABLED=false
-NPC_DOT_GROUP_IDS=<same approved groups>
+NPC_DOT_DYNAMIC_ACCESS=true
+NPC_DOT_STRICT_GROUP=true
+NPC_DOT_GROUP_IDS=<legacy static mode only>
 ```
 
 Keep the existing webhook and bridge internal keys. Do not put any OAuth key
@@ -190,6 +194,13 @@ its actual subscription and uses its existing temporary HTTPS tunnel.
   The local pilot is enabled by default in dynamic mode and does not invoke a Dot.
   Disable with `NpcDot__GroupPilotEnabled=false` and `NPC_DOT_GROUP_PILOT_ENABLED=false`.
   Full AI group routing still requires the independent group Dot configuration.
+- Strict group mode now captures explicit NPC/Bott requests even when Group Dot
+  is not configured. Authorized actors receive a deterministic unavailable
+  notice; rejected requests never fall through to the legacy AI. Native @Bott,
+  reply to bot, NPC ơi, Bott ơi, /npc and /dot are supported. Ordinary messages
+  remain outside this NPC lane. No bare follow-up lease is implemented yet.
+- See [NPC_GROUP_AGENT_DESIGN.md](NPC_GROUP_AGENT_DESIGN.md) for the isolated
+  group runtime, subscription prerequisites, benchmark and rollout gates.
 - Grants persist in the application database. Each grant version fences queued
   responses; revocation and re-grant do not reactivate older jobs.
 - A final Dot response may contain one standalone `[sticker:cheer]` marker (also
