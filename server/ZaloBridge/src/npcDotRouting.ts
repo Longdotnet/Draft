@@ -76,7 +76,13 @@ export function consumesNpcCandidate(event: NpcDotEvent, accepted: boolean, conf
 }
 
 function naturalInvocation(text: string): boolean {
-  return /^(?:npc|bott)(?:\s+ơi(?=\s|[,:!?]|$)|[,:!?](?=\s|$)|$)/iu.test(text);
+  const normalized = text.normalize("NFC").trim();
+  // Addressed wake phrases only: accept both the account's Bott name and
+  // common Bot/NPC aliases, including greetings in either word order.
+  // Do not turn ordinary group chatter or third-person mentions into requests.
+  return /^(?:npc|bott?)(?:\s+ơi(?=\s|[,:!?]|$)|[,:!?](?=\s|$)|$)/iu.test(normalized) ||
+    /^(?:hello|hi|hey|alo|chào|xin chào)\s*[,!]??\s+(?:npc|bott?)(?:\s+ơi)?(?:[,.!?]+|\s|$)/iu.test(normalized) ||
+    /^(?:npc|bott?)\s+(?:hello|hi|hey|alo|chào|xin chào)(?=\s|[,.!?]|$)/iu.test(normalized);
 }
 
 // Only Zalo's photo CDN, not arbitrary web links, can enter the image reader.

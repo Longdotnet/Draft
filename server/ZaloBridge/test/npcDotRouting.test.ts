@@ -93,6 +93,8 @@ test("strict group owns explicit NPC turns even without a configured group Dot",
   const group = { ...dm, kind: "group" as const, threadId: "new-group", senderId: "member", trackedGroup: false };
   for (const changes of [
     {content:"/dot hello"}, {content:"/npc hello"}, {content:"Bott ơi, alo"},
+    {content:"hello bot"}, {content:"Bot ơi"}, {content:"Bott alo hello"},
+    {content:"Hello, Bott!"}, {content:"xin chào NPC"}, {content:"bot hello"},
     {content:"NPC ơi, hello"}, {content:"@Bott alo", mentionedBot:true},
     {content:"Hỏi tiếp nhé", repliesToBot:true}
   ]) {
@@ -104,6 +106,9 @@ test("strict group owns explicit NPC turns even without a configured group Dot",
   }
   assert.equal(selectNpcDotEvent({...group, content:"Long ơi, Bott nói gì vậy?"}, strict), null);
   assert.equal(selectNpcDotEvent({...group, content:"hello"}, strict), null);
+  for (const content of ["hello bạn", "hello botnet", "botnet hello", "hôm nay bot nói gì", "Long ơi bot hello"]) {
+    assert.equal(selectNpcDotEvent({...group, content}, strict), null);
+  }
   const raw = selectNpcDotEvent({...group, senderId:"owner", content:"/dot /npc grant 123456 admin"}, strict);
   assert.equal(raw?.adminCommand, undefined);
   // Check exact native mention positions instead of accepting a raw UID in text.
