@@ -31,6 +31,11 @@ yarn-error.log*
 .env.*
 !.env.example
 appsettings.Production.json
+server/NpcDotBridge/bridge.toml
+**/__pycache__/
+**/.pytest_cache/
+**/.venv/
+.tmp/npc-dot-test-pg/
 
 # IDE/editor files
 .vs/

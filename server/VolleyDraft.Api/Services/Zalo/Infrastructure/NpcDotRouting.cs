@@ -1,0 +1,60 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace VolleyDraft.Api.Services;
+
+public sealed record NpcDotEvent(string Scope, string AccountId, string ThreadId, string SenderId,
+    string MessageId, string Text);
+
+public sealed record NpcDotRoute(Uri BaseUrl, string ApiKey, string Channel, string SubscriptionId)
+{
+    public string Fingerprint => NpcDotRouting.Hash(BaseUrl.AbsoluteUri, Channel, SubscriptionId);
+}
+
+public static class NpcDotRouting
+{
+    public static bool Enabled(IConfiguration configuration) => configuration.GetValue("NpcDot:Enabled", false);
+
+    public static NpcDotRoute? Resolve(IConfiguration configuration, NpcDotEvent incoming)
+    {
+        if (!Enabled(configuration) || !ValidId(incoming.AccountId) || !ValidId(incoming.ThreadId) ||
+            !ValidId(incoming.SenderId) || !ValidId(incoming.MessageId) ||
+            incoming.AccountId != configuration["NpcDot:AccountId"] ||
+            incoming.SenderId == incoming.AccountId) return null;
+        if (incoming.Scope == "private")
+        {
+            var owner = configuration["NpcDot:OwnerId"];
+            return ValidId(owner) && incoming.SenderId == owner && incoming.ThreadId == owner
+                ? ReadRoute(configuration, "Personal", "npc-personal") : null;
+        }
+        if (incoming.Scope != "group" || !configuration.GetValue("NpcDot:GroupEnabled", false)) return null;
+        var groups = (configuration["NpcDot:GroupIds"] ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (!groups.Contains(incoming.ThreadId, StringComparer.Ordinal)) return null;
+        var personal = ReadRoute(configuration, "Personal", "npc-personal");
+        var group = ReadRoute(configuration, "Group", "npc-group");
+        // Use a separately provisioned, group-only Dot and credential. Channel names
+        // alone are not a security boundary for a Dot's personal memory.
+        return personal is not null && group is not null &&
+            personal.BaseUrl != group.BaseUrl && personal.ApiKey != group.ApiKey &&
+            personal.SubscriptionId != group.SubscriptionId ? group : null;
+    }
+
+    public static bool ValidText(string? text) => !string.IsNullOrWhiteSpace(text) && text.Length <= 16000;
+    public static bool ValidId(string? value) => !string.IsNullOrWhiteSpace(value) && value.Length <= 160 && value == value.Trim();
+    public static string Hash(params string[] fields) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(fields)))).ToLowerInvariant();
+
+    private static NpcDotRoute? ReadRoute(IConfiguration configuration, string scope, string channel)
+    {
+        var prefix = $"NpcDot:{scope}:";
+        var key = configuration[prefix + "ApiKey"];
+        var id = configuration[prefix + "SubscriptionId"];
+        var url = configuration[prefix + "BaseUrl"];
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var parsed) ||
+            (parsed.Scheme != "https" && !(parsed.Scheme == "http" && parsed.IsLoopback)) ||
+            parsed.UserInfo.Length != 0 || parsed.Query.Length != 0 || parsed.Fragment.Length != 0 ||
+            string.IsNullOrWhiteSpace(key) || key.Length < 32 || !ValidId(id)) return null;
+        return new NpcDotRoute(new Uri(parsed.AbsoluteUri.TrimEnd('/') + "/"), key, channel, id!);
+    }
+}

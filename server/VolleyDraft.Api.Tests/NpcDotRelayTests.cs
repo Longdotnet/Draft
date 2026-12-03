@@ -1,0 +1,145 @@
+using System.Net;
+using System.Net.Http.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using VolleyDraft.Api.Data;
+using VolleyDraft.Api.Models;
+using VolleyDraft.Api.Services;
+using Xunit;
+
+namespace VolleyDraft.Api.Tests;
+
+public sealed class NpcDotRelayTests
+{
+    private static Dictionary<string, string?> Settings() => new()
+    {
+        ["NpcDot:Enabled"] = "true", ["NpcDot:AccountId"] = "bot", ["NpcDot:OwnerId"] = "owner",
+        ["NpcDot:Personal:BaseUrl"] = "https://personal.example/",
+        ["NpcDot:Personal:ApiKey"] = new string('p', 32),
+        ["NpcDot:Personal:SubscriptionId"] = "sub_personal",
+        ["NpcDot:GroupEnabled"] = "true", ["NpcDot:GroupIds"] = "allowed",
+        ["NpcDot:Group:BaseUrl"] = "https://group.example/",
+        ["NpcDot:Group:ApiKey"] = new string('g', 32), ["NpcDot:Group:SubscriptionId"] = "sub_group",
+        ["Zalo:CredentialEncryptionKey"] = "test-only-key"
+    };
+
+    private static readonly NpcDotEvent Private = new("private", "bot", "owner", "owner", "message1", "Hello Dot");
+    private static readonly NpcDotEvent Group = new("group", "bot", "allowed", "member", "message1", "Volleyball rules");
+
+    [Fact]
+    public void Routes_fail_closed_and_group_cannot_reuse_personal_dot()
+    {
+        var values = Settings();
+        IConfiguration Config() => new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        Assert.Equal("npc-personal", NpcDotRouting.Resolve(Config(), Private)?.Channel);
+        Assert.Null(NpcDotRouting.Resolve(Config(), Private with { SenderId = "stranger" }));
+        Assert.Null(NpcDotRouting.Resolve(Config(), Private with { ThreadId = "stranger" }));
+        Assert.Null(NpcDotRouting.Resolve(Config(), Private with { AccountId = "other" }));
+        Assert.Equal("npc-group", NpcDotRouting.Resolve(Config(), Group)?.Channel);
+        Assert.Null(NpcDotRouting.Resolve(Config(), Group with { ThreadId = "other" }));
+        values["NpcDot:Group:ApiKey"] = values["NpcDot:Personal:ApiKey"];
+        Assert.Null(NpcDotRouting.Resolve(Config(), Group));
+        values["NpcDot:Group:ApiKey"] = new string('g', 32);
+        values["NpcDot:Group:SubscriptionId"] = values["NpcDot:Personal:SubscriptionId"];
+        Assert.Null(NpcDotRouting.Resolve(Config(), Group));
+        values["NpcDot:Enabled"] = "false";
+        Assert.Null(NpcDotRouting.Resolve(Config(), Private));
+    }
+
+    [Fact]
+    public async Task Queue_is_durable_deduplicates_and_delivers_only_to_original_private_chat()
+    {
+        var ct = CancellationToken.None;
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        var options = new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options;
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(Settings()).Build();
+        await using (var initial = new VolleyDraftDbContext(options))
+        {
+            await initial.Database.EnsureCreatedAsync(ct);
+            initial.Users.Add(new User { Id = "admin", Email = "npc@example.test" });
+            initial.ZaloConnections.Add(new ZaloConnection { AdminUserId = "admin", AccountZaloId = "bot" });
+            await initial.SaveChangesAsync(ct);
+        }
+        var submits = 0;
+        var sends = 0;
+        var remote = new DelegateHandler(async request =>
+        {
+            Assert.Equal("personal.example", request.RequestUri!.Host);
+            Assert.Equal(new string('p', 32), request.Headers.Authorization?.Parameter);
+            if (request.Method == HttpMethod.Post)
+            {
+                submits++;
+                var payload = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+                Assert.Equal("Hello Dot", payload.GetProperty("text").GetString());
+                Assert.Equal("npc-personal", payload.GetProperty("channel").GetString());
+                Assert.Equal(64, payload.GetProperty("idempotency_key").GetString()!.Length);
+                return Json(new { request_id = "req_1", channel = "npc-personal", subscription_id = "sub_personal" });
+            }
+            return Json(new { request_id = "req_1", channel = "npc-personal", subscription_id = "sub_personal",
+                reply_status = "replied", delivery_status = "accepted", reply = "PONG NPC" });
+        });
+        var transport = new DelegateHandler(async request =>
+        {
+            sends++;
+            Assert.Equal("/v1/npc-private-messages", request.RequestUri!.AbsolutePath);
+            var payload = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+            Assert.Equal("owner", payload.GetProperty("threadId").GetString());
+            Assert.Equal("PONG NPC", payload.GetProperty("message").GetString());
+            return Json(new { sent = true, mock = false, messageId = "zalo-receipt" });
+        });
+        using var http = new HttpClient(transport) { BaseAddress = new Uri("http://localhost:3000/") };
+        var zalo = new ZaloBridgeClient(http);
+        NpcDotRelay Relay(VolleyDraftDbContext db) => new(db, configuration, new ZaloCredentialProtector(configuration),
+            new Factory(remote), zalo, new NpcDotSchema(), NullLogger<NpcDotRelay>.Instance);
+        await using (var ingress = new VolleyDraftDbContext(options))
+        {
+            var relay = Relay(ingress);
+            Assert.True(await relay.EnqueueAsync(Private, ct));
+            Assert.True(await relay.EnqueueAsync(Private, ct));
+            Assert.False(await relay.EnqueueAsync(Private with { Text = "different" }, ct));
+            Assert.False(await relay.EnqueueAsync(Private with { SenderId = "stranger" }, ct));
+            var row = await ingress.NpcDotJobs.AsNoTracking().SingleAsync(ct);
+            Assert.DoesNotContain("Hello Dot", row.TextCipher!);
+        }
+        // Reopen scopes as a service restart would do.
+        await using (var worker = new VolleyDraftDbContext(options))
+        {
+            Assert.True(await Relay(worker).RunOneAsync(ct));
+            await worker.NpcDotJobs.ExecuteUpdateAsync(s => s.SetProperty(x => x.NextAt, 0L), ct);
+        }
+        await using (var worker = new VolleyDraftDbContext(options))
+        {
+            Assert.True(await Relay(worker).RunOneAsync(ct));
+            Assert.True(await Relay(worker).RunOneAsync(ct));
+            var row = await worker.NpcDotJobs.AsNoTracking().SingleAsync(ct);
+            Assert.Equal("done", row.Status);
+            Assert.Null(row.TextCipher);
+            Assert.Null(row.ReplyCipher);
+            Assert.False(await Relay(worker).RunOneAsync(ct));
+        }
+        Assert.Equal(1, submits);
+        Assert.Equal(1, sends);
+    }
+
+    [Fact]
+    public void Chunking_keeps_surrogate_pairs_and_zalo_length_limit()
+    {
+        var text = new string('a', 1799) + "😀" + new string('b', 2000);
+        var parts = NpcDotRelay.SplitReply(text);
+        Assert.Equal(text, string.Concat(parts));
+        Assert.All(parts, part => Assert.InRange(part.Length, 1, 1800));
+    }
+
+    private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
+    private sealed class DelegateHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);
+    }
+    private sealed class Factory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+}

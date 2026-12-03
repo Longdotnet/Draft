@@ -1,0 +1,14 @@
+# Tested direct dependency versions, upstream dots-bridge 0.6.0 (46010a7).
+anyio==4.16.0
+fastmcp==4.2.6
+mcp==2.3.0
+mcp-types==2.3.0
+httpx==0.29.0
+cryptography==51.0.0
+pydantic==2.14.4
+starlette==1.10.0
+uvicorn==0.55.0
+websockets==17.4
+psycopg==3.3.9
+psycopg-binary==3.3.9
+psycopg-pool==3.3.3

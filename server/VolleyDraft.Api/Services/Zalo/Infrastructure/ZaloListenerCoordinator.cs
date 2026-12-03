@@ -87,7 +87,10 @@ public sealed class ZaloListenerCoordinator(
                 .Select(target => target.GroupId)
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
-            if (groupIds.Count == 0)
+            var personalDotConfigured = NpcDotRouting.Resolve(configuration,
+                new NpcDotEvent("private", accountId, configuration["NpcDot:OwnerId"] ?? "",
+                    configuration["NpcDot:OwnerId"] ?? "", "listener-check", "")) is not null;
+            if (groupIds.Count == 0 && !personalDotConfigured)
             {
                 await bridge.StopListenerAsync(connection.AccountZaloId);
                 return true;

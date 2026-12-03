@@ -15,6 +15,7 @@ import {
 } from "./listenerReplacement.js";
 import { wrapProviderReadApi } from "./providerApiBoundary.js";
 import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
+import { isNpcPrivateTarget, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
 import type {
   BridgeBoardPage,
   BridgeGroup,
@@ -228,6 +229,7 @@ type MinimalQrEvent = {
 const outgoingIdempotency = new Map<string, { expiresAt: number; result: Promise<BridgeSendResult> }>();
 const pendingBoardEvents = new Map<string, ReturnType<typeof setTimeout>>();
 const inboundMessageGate = new InboundMessageDeliveryGate();
+const npcDotInboundGate = new InboundMessageDeliveryGate();
 
 type MinimalZaloClient = {
   login(credentials: ZaloCredentials): Promise<MinimalZaloApi>;
@@ -244,7 +246,7 @@ const runtime = ZaloRuntime as unknown as {
     QRCodeDeclined: number;
     GotLoginInfo: number;
   };
-  ThreadType: { Group: number };
+  ThreadType: { Group: number; User: number };
 };
 const { Zalo, BoardType, LoginQRCallbackEventType, ThreadType } = runtime;
 
@@ -341,7 +343,7 @@ function normalizeMentions(value: MinimalMessage["data"]["mentions"]): BridgeMen
 
 async function postWebhook(
   listener: ActiveListener,
-  event: IncomingGroupMessageEvent | PollBoardChangedEvent | GroupMembershipChangedEvent | GroupPresenceSignalEvent,
+  event: IncomingGroupMessageEvent | PollBoardChangedEvent | GroupMembershipChangedEvent | GroupPresenceSignalEvent | NpcDotEvent,
   webhookUrl = listener.webhookUrl,
 ) {
   let lastError: unknown;
@@ -528,6 +530,34 @@ function handleSeenMessages(accountId: string, listener: ActiveListener, events:
 }
 
 async function handleIncomingMessage(accountId: string, listener: ActiveListener, message: MinimalMessage) {
+  const dotEvent = selectNpcDotEvent({
+    accountId,
+    botId: listener.botId,
+    threadId: message.type === ThreadType.User ? normalizeMemberId(message.threadId) : normalizeId(message.threadId),
+    senderId: normalizeMemberId(message.data.uidFrom),
+    messageId: normalizeId(message.data.msgId || message.data.cliMsgId),
+    content: message.data.content,
+    isSelf: message.isSelf,
+    kind: message.type === ThreadType.User ? "private" : message.type === ThreadType.Group ? "group" : "other",
+    trackedGroup: listener.groupIds.has(normalizeId(message.threadId)),
+  });
+  if (dotEvent) {
+    // Keep this event separate from the existing group analytics / business handlers.
+    const reservation = npcDotInboundGate.reserve(accountId,
+      JSON.stringify([dotEvent.scope, dotEvent.threadId, dotEvent.senderId, dotEvent.messageId]));
+    if (!reservation) return;
+    try {
+      const url = new URL(listener.webhookUrl);
+      url.pathname = url.pathname.replace(/\/events\/?$/, "/dot-events");
+      if (!url.pathname.endsWith("/dot-events")) throw new Error("Invalid NPC event endpoint");
+      await postWebhook(listener, dotEvent, url.toString());
+      npcDotInboundGate.commit(reservation);
+    } catch (error) {
+      npcDotInboundGate.release(reservation);
+      throw error;
+    }
+    return;
+  }
   if (message.type !== ThreadType.Group) return;
   const groupId = normalizeId(message.threadId);
   if (!listener.groupIds.has(groupId)) return;
@@ -833,6 +863,17 @@ export async function sendGroupMessage(request: SendGroupMessageRequest) {
     return result;
   }
   return sendGroupMessageCore(request);
+}
+
+export async function sendNpcPrivateMessage(accountId: string, threadId: string, message: string): Promise<BridgeSendResult> {
+  if (!isNpcPrivateTarget(accountId, threadId)) throw new Error("NPC private target not authorized");
+  const listener = activeListeners.get(accountId);
+  if (!listener) throw new Error("Zalo listener is not active for this account");
+  if (mockMode) return { sent: true, mock: true, messageId: null };
+  if (!listener.api) throw new Error("Zalo provider API is not available");
+  const sent = await listener.api.sendMessage({ msg: message }, threadId, ThreadType.User);
+  const messageId = normalizeId(sent.message?.msgId) || null;
+  return { sent: true, mock: false, messageId };
 }
 
 export async function sendGroupVideo(request: SendGroupVideoRequest): Promise<BridgeSendResult> {

@@ -73,6 +73,14 @@ builder.Services.AddScoped<ZaloDraftReadinessService>();
 builder.Services.AddScoped<ZaloScheduledDraftService>();
 builder.Services.AddScoped<ZaloOverbookService>();
 builder.Services.AddScoped<ZaloInboundCoordinator>();
+builder.Services.AddSingleton<NpcDotSchema>();
+builder.Services.AddScoped<NpcDotRelay>();
+builder.Services.AddHostedService<NpcDotRelayWorker>();
+builder.Services.AddHostedService<NpcDotHost>();
+builder.Services.AddHttpClient("NpcDotHost", client => client.Timeout = TimeSpan.FromSeconds(40))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false });
+builder.Services.AddHttpClient("NpcDotBridge", client => client.Timeout = TimeSpan.FromSeconds(25))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddScoped<SessionWaitlistService>();
 builder.Services.AddScoped<ZaloBotActionHistoryService>();
 builder.Services.AddScoped<ZaloActivityBackfillCoordinator>();
@@ -282,6 +290,18 @@ if (app.Environment.IsDevelopment())
 
 app.Use(async (httpContext, next) =>
 {
+    if (NpcDotHostProxy.IsRoute(httpContext.Request.Path))
+    {
+        await NpcDotHostProxy.ForwardAsync(httpContext,
+            httpContext.RequestServices.GetRequiredService<IConfiguration>(),
+            httpContext.RequestServices.GetRequiredService<IHttpClientFactory>());
+        return;
+    }
+    await next(httpContext);
+});
+
+app.Use(async (httpContext, next) =>
+{
     var accessPolicy = httpContext.RequestServices.GetRequiredService<ClientIpAccessPolicy>();
     if (!ClientIpAccessPolicy.IsInfrastructureRequest(httpContext) &&
         !accessPolicy.IsAllowed(httpContext))
@@ -337,6 +357,22 @@ app.MapPost("/api/internal/zalo/events", async (
 
     var handling = await coordinator.HandleAsync(incoming, cancellationToken);
     return Results.Ok(new { accepted = handling.Accepted, handledBy = handling.HandledBy });
+});
+
+app.MapPost("/api/internal/zalo/dot-events", async (
+    HttpContext httpContext, NpcDotEvent incoming, NpcDotRelay relay,
+    IConfiguration configuration, CancellationToken cancellationToken) =>
+{
+    if (!NpcDotRouting.Enabled(configuration)) return Results.NotFound();
+    var key = configuration["Zalo:WebhookKey"] ?? configuration["Zalo:BridgeInternalKey"];
+    if (string.IsNullOrWhiteSpace(key)) return Results.StatusCode(503);
+    var supplied = httpContext.Request.Headers["x-zalo-bridge-key"];
+    if (supplied.Count != 1 || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes(supplied.ToString())))
+        return Results.Unauthorized();
+    return await relay.EnqueueAsync(incoming, cancellationToken)
+        ? Results.Accepted(value: new { accepted = true })
+        : Results.StatusCode(403);
 });
 
 app.MapPost("/api/internal/zalo/membership-events", async (

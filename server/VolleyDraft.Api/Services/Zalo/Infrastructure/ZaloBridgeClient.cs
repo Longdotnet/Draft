@@ -176,6 +176,19 @@ public sealed class ZaloBridgeClient
         await ReadAsync<BridgeStopListenerResponse>(response);
     }
 
+    public async Task<BridgeSendMessageResponse> SendNpcPrivateMessageAsync(
+        string accountId, string threadId, string message, string idempotencyKey, CancellationToken cancellationToken)
+    {
+        using var response = await httpClient.PostAsJsonAsync(
+            "v1/npc-private-messages", new { accountId, threadId, message, idempotencyKey }, cancellationToken);
+        return await ReadAsync<BridgeSendMessageResponse>(response);
+    }
+
+    public Task<BridgeSendMessageResponse> SendNpcGroupMessageAsync(
+        string accountId, string groupId, string message, string idempotencyKey, string parentMessageId) =>
+        SendGroupMessagePartAsync(accountId, groupId, message, [], null, idempotencyKey,
+            null, null, null, parentMessageId);
+
     public async Task<BridgeSendMessageResponse> SendGroupMessageAsync(
         string accountId,
         string groupId,

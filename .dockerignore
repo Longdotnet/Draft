@@ -19,4 +19,8 @@ scripts
 *.db-wal
 .env
 .env.*
+**/bridge.toml
+**/__pycache__
+**/.pytest_cache
+**/.venv
 file_*.png

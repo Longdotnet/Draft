@@ -70,6 +70,7 @@ public sealed class ClientIpAccessPolicy(IConfiguration configuration)
         if (HttpMethods.IsPost(httpContext.Request.Method) &&
             (path.Equals("/api/internal/scheduler/tick", StringComparison.OrdinalIgnoreCase) ||
              path.Equals("/api/internal/zalo/events", StringComparison.OrdinalIgnoreCase) ||
+             path.Equals("/api/internal/zalo/dot-events", StringComparison.OrdinalIgnoreCase) ||
              path.Equals("/api/internal/zalo/membership-events", StringComparison.OrdinalIgnoreCase) ||
              path.Equals("/api/internal/zalo/presence-events", StringComparison.OrdinalIgnoreCase) ||
              path.Equals("/api/internal/zalo/poll-events", StringComparison.OrdinalIgnoreCase) ||

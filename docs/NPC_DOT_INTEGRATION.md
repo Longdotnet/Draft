@@ -1,0 +1,108 @@
+# NPC Dot integration — gated rollout
+
+Base revision: 8b8eb27. The application relay uses the existing dots-bridge HTTP
+contract, tested with the owner's actual Dot in the local POC. This is not a
+replacement implementation of the MCP/OAuth server. The upstream MIT implementation
+is vendored in server/NpcDotBridge, and the Draft container supervises the loopback
+Python host. The new route is disabled unless configured on both Draft and Zalo Bridge.
+
+## Behavior and isolation
+
+- Private: only the configured provider account and owner UID, with a matching
+  direct thread; ordinary text is accepted. Never forward a stranger's DM.
+- Group: explicitly enable only an approved tracked group. Only `/dot <question>`
+  is routed. Ordinary messages and volleyball commands use the existing pipeline.
+  Members should be informed that the explicit command sends their question to AI.
+- Group requires a separately provisioned group-only Dot, with no personal
+  memory or connected private data/tools. A different channel alone is not a
+  security boundary. The relay rejects shared URL, key or subscription ID.
+  This is a configuration guard, not independent proof of Dot isolation.
+- The application queue stores encrypted text and reply until terminal state,
+  deduplicates using a scoped provider message identity, uses durable leases,
+  retries submit/poll with backoff, validates subscription/channel/request identity,
+  splits long final text, and sends only to the stored original thread.
+  Unknown provider send outcomes are marked uncertain, not blindly retried.
+- Does not forward ambient history, group private context, proactive pushes,
+  progress updates or arbitrary Zalo actions. Current MVP handles text and final
+  replies. Existing deterministic volleyball mutations stay in the existing bot.
+
+## Configuration (do not commit values)
+
+Draft API environment:
+
+```text
+NpcDot__Enabled=false
+NpcDot__HostEnabled=false
+NPC_DOT_PUBLIC_ORIGIN=https://draft-ac05.onrender.com
+NPC_DOT_REDIRECT_URI=<exact callback from the production connector>
+NPC_DOT_OWNER_KEY=<new private consent key>
+NPC_DOT_API_KEY=<new private application key>
+NPC_DOT_STORAGE_KEY=<Fernet key; keep stable across redeploys>
+NPC_DOT_POSTGRES_DSN=<Render internal PostgreSQL URL>
+NpcDot__AccountId=<connected NPC account UID>
+NpcDot__OwnerId=<owner Zalo UID>
+NpcDot__Personal__BaseUrl=http://127.0.0.1:8765
+NpcDot__Personal__ApiKey=<secret>
+NpcDot__Personal__SubscriptionId=<verified subscription>
+NpcDot__GroupEnabled=false
+NpcDot__GroupIds=<comma-separated approved group IDs>
+NpcDot__Group__BaseUrl=<independent group-only bridge URL>
+NpcDot__Group__ApiKey=<independent secret>
+NpcDot__Group__SubscriptionId=<independent subscription>
+```
+
+Zalo Bridge environment:
+
+```text
+NPC_DOT_ENABLED=false
+NPC_DOT_ACCOUNT_ID=<same account UID>
+NPC_DOT_OWNER_ID=<same owner UID>
+NPC_DOT_GROUP_ENABLED=false
+NPC_DOT_GROUP_IDS=<same approved groups>
+```
+
+Keep the existing webhook and bridge internal keys. Do not put any OAuth key
+or callback signing secret into the group or repository. Use the existing
+credential encryption key, stable across restarts. Table NpcDotJobs is created
+idempotently on first enabled use. Terminal jobs are pruned after seven days.
+Disable the two ingress flags and HostEnabled for rollback. No production
+schema change is applied until the relevant feature is enabled.
+
+The personal cloud host uses a transactionally encrypted SQLite image inside
+PostgreSQL table npc_dot_bridge_state, with a per-namespace advisory lock.
+The low-volume pilot is bounded to an 8 MiB plaintext image; prune terminal
+messages/receipts after seven days and compact hourly. It is not a scalable
+relational port. Real memory/latency under Render's 512 MB limit must be measured
+before enabling group traffic. The application-side NpcDotJobs table is relational.
+
+When HostEnabled is configured, test:
+`GET /health/npc-dot`, `GET /.well-known/oauth-authorization-server`, and
+`GET /npc-dot/app/subscriptions` (application bearer key required). The public
+MCP endpoint is `https://draft-ac05.onrender.com/mcp`. The app API supports
+`POST /npc-dot/app/messages` and `GET /npc-dot/app/messages/<request_id>`,
+with separate bearer authentication. Never expose the app key in chat/logs.
+Register a new production connector and use its exact callback before OAuth
+consent; the original temporary tunnel registration is not portable.
+
+## Validation / rollout gates
+
+1. Build and run targeted tests in the isolated branch. Local PostgreSQL
+   tests validate persistence; real Render/Zalo transport still requires testing.
+2. Deploy with all feature flags off first, verify both health revisions and
+   listener recovery. Configure the host only with private environment values.
+3. Reconnect OAuth and subscribe on the production origin. Server may grant
+   indefinite subscription only when the client explicitly requests ttlMs:null;
+   otherwise honor the finite lifetime and OpenAI renewal. Current Dot interface
+   reported that it cannot pass ttlMs. Do not modify its active lease manually.
+4. Enable personal mode only after staging verifies real owner DM, invalid
+   sender rejection, duplicate, restart, revoked access, and confirmed reply.
+5. Enable group only after isolated group-only Dot and consent/allowlist checks,
+   group delivery and ordinary volleyball regression checks pass. Verify no
+   private memory or permissions are reachable from group input.
+6. Verify operating without laptop and on host restarts. Existing 8-minute
+   bridge keep-alive and 15-minute recovery workflow are unchanged. Render
+   quota, availability and ChatGPT limits still apply.
+
+The current branch is a development integration, not a production-ready
+always-on deployment. The POC is under C:\Project\dots-bridge-poc; it retains
+its actual subscription and uses its existing temporary HTTPS tunnel.

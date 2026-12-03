@@ -24,6 +24,7 @@ import { normalizeGroupVideoRequest } from "./groupVideoRequest.js";
 import { isStickerReaction } from "./stickerLogic.js";
 import { sendGroupSticker } from "./stickerGateway.js";
 import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
+import { isNpcPrivateTarget } from "./npcDotRouting.js";
 import {
   drainWebhookDeliveries,
   getWebhookDeliveryStats,
@@ -44,6 +45,7 @@ import {
   getQrLogin,
   getUserProfiles,
   sendGroupMessage,
+  sendNpcPrivateMessage,
   sendGroupVideo,
   undoGroupMessage,
   startListener,
@@ -59,6 +61,7 @@ if (!configuredInternalKey && process.env.NODE_ENV === "production") {
 const internalKey = configuredInternalKey || "development-zalo-bridge-key";
 const apiKeepAliveConfiguration = getApiKeepAliveConfiguration();
 const outboundMessageIdempotency = new ScopedOutboundIdempotency<Awaited<ReturnType<typeof sendGroupMessage>>>();
+const outboundNpcPrivateIdempotency = new ScopedOutboundIdempotency<Awaited<ReturnType<typeof sendNpcPrivateMessage>>>();
 const outboundVideoIdempotency = new ScopedOutboundIdempotency<Awaited<ReturnType<typeof sendGroupVideo>>>();
 const outboundStickerIdempotency = new ScopedOutboundIdempotency<Awaited<ReturnType<typeof sendGroupSticker>>>();
 const listenerLifecycle = new KeyedSerialExecutor();
@@ -324,6 +327,27 @@ app.delete("/v1/listeners/:accountId", async (request, response) => {
 
 app.get("/v1/listeners", (_request, response) => {
   response.json({ listeners: getListenerStatuses() });
+});
+
+app.post("/v1/npc-private-messages", async (request, response) => {
+  const body = request.body as { accountId?: unknown; threadId?: unknown; message?: unknown; idempotencyKey?: unknown };
+  const { accountId, threadId, message, idempotencyKey } = body;
+  if (typeof accountId !== "string" || typeof threadId !== "string" ||
+      typeof message !== "string" || !message.trim() || message.length > 1800 ||
+      typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 128) {
+    response.status(400).json({ error: "Invalid NPC private message" });
+    return;
+  }
+  if (!isNpcPrivateTarget(accountId, threadId)) {
+    response.status(403).json({ error: "NPC private target not authorized" });
+    return;
+  }
+  response.json(await outboundNpcPrivateIdempotency.run(
+    { accountId, groupId: threadId, idempotencyKey },
+    { message },
+    () => zaloProviderTrafficGovernor.runWithAccount(accountId,
+      () => sendNpcPrivateMessage(accountId, threadId, message), "message.send"),
+  ));
 });
 
 app.post("/v1/group-messages", async (request, response) => {

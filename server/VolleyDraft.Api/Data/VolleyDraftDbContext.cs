@@ -11,6 +11,7 @@ public sealed partial class VolleyDraftDbContext(DbContextOptions<VolleyDraftDbC
     public DbSet<SessionPlayer> SessionPlayers => Set<SessionPlayer>();
     public DbSet<PlayerProfile> PlayerProfiles => Set<PlayerProfile>();
     public DbSet<ZaloConnection> ZaloConnections => Set<ZaloConnection>();
+    public DbSet<NpcDotJob> NpcDotJobs => Set<NpcDotJob>();
     public DbSet<PollImport> PollImports => Set<PollImport>();
     public DbSet<ZaloGroupMessage> ZaloGroupMessages => Set<ZaloGroupMessage>();
     public DbSet<ZaloBotLearnedRule> ZaloBotLearnedRules => Set<ZaloBotLearnedRule>();
@@ -49,6 +50,11 @@ public sealed partial class VolleyDraftDbContext(DbContextOptions<VolleyDraftDbC
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<NpcDotJob>(entity =>
+        {
+            entity.HasKey(job => job.Id);
+            entity.HasIndex(job => new { job.Status, job.NextAt });
+        });
         modelBuilder.Entity<User>(entity =>
         {
             entity.HasIndex(user => user.Email).IsUnique();
