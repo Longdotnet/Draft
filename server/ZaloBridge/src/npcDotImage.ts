@@ -28,7 +28,9 @@ export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fe
     const response = await fetcher(url, { redirect: "error", signal: AbortSignal.timeout(30000) });
     contentType = ((response.headers.get("content-type") ?? "").split(";")[0] ?? "").trim().toLowerCase();
     const allowedTypes = allowGif ? ["image/png", "image/jpeg", "image/webp", "image/gif"] : ["image/png", "image/jpeg", "image/webp"];
-    if (!response.ok || !response.body || !allowedTypes.includes(contentType) ||
+    if(contentType==="image/jpg"||contentType==="image/pjpeg")contentType="image/jpeg";
+    if(contentType==="image/x-png")contentType="image/png";
+    if (!response.ok || !response.body || (!allowedTypes.includes(contentType)&&!["","application/octet-stream","binary/octet-stream"].includes(contentType)) ||
         Number(response.headers.get("content-length")) > maxImageBytes) {
       await response.body?.cancel();
       throw new Error("Invalid NPC image response");
@@ -55,7 +57,7 @@ export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fe
   catch { throw new Error("NPC image content does not match its type"); }
   const extension = dimensions.type;
   if ((extension !== "png" && extension !== "jpg" && extension !== "webp" && !(allowGif && extension === "gif")) ||
-      contentType !== (extension === "jpg" ? "image/jpeg" : `image/${extension}`))
+      (!["","application/octet-stream","binary/octet-stream"].includes(contentType)&&contentType !== (extension === "jpg" ? "image/jpeg" : `image/${extension}`)))
     throw new Error("NPC image content does not match its type");
   const { width, height } = dimensions;
   if (!width || !height || width > 16384 || height > 16384 || width * height > 40000000)

@@ -6,7 +6,8 @@ namespace VolleyDraft.Api.Services;
 // Identity and grants live in Draft, never in the model's memory or user-supplied display name.
 public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configuration)
 {
-    public const string GroupHelp = "Super Admin có thể quản lý quyền NPC trực tiếp trong nhóm.\nCấp Member: /dot cấp quyền member cho @Tên\nCấp Admin: /dot cấp quyền admin cho @Tên\nGỡ quyền: /dot gỡ quyền @Tên\nXem quyền: /dot danh sách quyền\nHãy chọn tag thật từ danh sách Zalo, không nhập UID. Cấp lại Member để hạ quyền Admin. Quyền NPC hiện áp dụng theo tài khoản NPC, không thay đổi vai trò quản trị nhóm Zalo.";
+    public const string GroupHelp = "Super Admin có thể quản lý quyền NPC trực tiếp trong nhóm.\nCấp Member: /dot cấp quyền member cho @Tên\nCấp Admin: /dot cấp quyền admin cho @Tên\nGỡ quyền: /dot gỡ quyền @Tên\nXem quyền: /dot danh sách quyền hoặc /dot danh sách cấp quyền member\nCấp hàng loạt: /dot cấp quyền member cho trưởng/phó nhóm (xem trước rồi xác nhận).\nHãy chọn tag thật từ danh sách Zalo, không nhập UID. Cấp lại Member để hạ quyền Admin. Quyền NPC hiện áp dụng theo tài khoản NPC, không thay đổi vai trò quản trị nhóm Zalo.";
+    public sealed record PermissionDirectory(IReadOnlyDictionary<string,string> Names,bool Complete,string[] Leaders,bool RolesVerified);
     public sealed record Grant(string UserId, string Role, string Version);
     public sealed record RouteAccess(NpcDotRoute Route, string Fingerprint, string Role);
 
@@ -37,30 +38,52 @@ public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configu
     // The command receipt and mutation commit atomically, so a replay cannot restore a revoked grant.
     public async Task<string> ExecuteCommandAsync(string accountId, string senderId, string scope,
         string threadId, string commandId, string text, CancellationToken ct,
-        IReadOnlyDictionary<string,string>? memberNames = null)
+        IReadOnlyDictionary<string,string>? memberNames = null,PermissionDirectory? directory=null)
     {
         if ((scope != "private" && scope != "group") || (scope == "private" && threadId != senderId) ||
             !NpcDotRouting.IsOwner(configuration, accountId, senderId))
             return "Không có quyền quản trị NPC.";
         var fields = text.Split(' ', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        memberNames=directory?.Names??memberNames;
         if (fields.Length == 2 && fields[1].Equals("self", StringComparison.OrdinalIgnoreCase))
             return "Bạn đã là Super Admin duy nhất của NPC. Không cần tự cấp quyền.";
         if (fields.Length == 2 && fields[1].Equals("help", StringComparison.OrdinalIgnoreCase))
             return GroupHelp;
         if (fields.Length == 2 && fields[1].Equals("bot", StringComparison.OrdinalIgnoreCase))
             return "Bott là tài khoản NPC, không cần cấp quyền như một thành viên.";
-        if (fields.Length == 2 && fields[1].Equals("permissions", StringComparison.OrdinalIgnoreCase))
+        if (fields.Length is 2 or 3 && fields[1].Equals("permissions", StringComparison.OrdinalIgnoreCase) &&
+            (fields.Length==2||fields[2] is "member" or "admin"))
         {
             var grants = await db.Database.SqlQuery<Grant>($"""
                 SELECT "UserId", "Role", "Version" FROM "NpcDotGrants" WHERE "AccountId"={accountId}
                 ORDER BY "UserId"
                 """).ToListAsync(ct);
+            if(fields.Length==3)grants=grants.Where(g=>g.Role==fields[2]).ToList();
             if (memberNames is null)
-                return "Bạn là Super Admin. Chưa thể đọc tên thành viên. Hãy xem danh sách quyền trong nhóm Zalo.";
+                return $"Bạn là Super Admin. Có {grants.Count} quyền NPC đã lưu theo tài khoản bot; chưa xác minh được danh bạ nhóm nên chưa thể liệt kê tên.";
             var visible = grants.Where(g => memberNames.ContainsKey(g.UserId)).ToList();
-            return "Super Admin: " + Name(senderId, memberNames) + "\n" +
-                (visible.Count == 0 ? "Không có quyền thành viên nào được ghi nhận trong danh bạ nhóm hiện có." :
-                string.Join("\n", visible.Select(g => Name(g.UserId, memberNames) + ": " + g.Role)));
+            var unknown=grants.Count-visible.Count;
+            var ownerName=Name(senderId,memberNames);
+            return "Super Admin: " + (ownerName=="thành viên được chọn"?"Bạn":ownerName) + "\n" +
+                (visible.Count == 0 ? grants.Count==0?"Chưa có quyền NPC nào khác được cấp ở vai trò đang xem.":"Chưa xác minh được thành viên có quyền trong danh bạ nhóm." :
+                string.Join("\n", visible.Select(g => Name(g.UserId, memberNames) + ": " + g.Role)))+
+                (unknown>0?$"\nCó {unknown} quyền đã lưu chưa đối chiếu được với thành viên nhóm này.": "")+
+                (directory?.Complete==false?"\nDanh bạ nhóm chưa đầy đủ.":"");
+        }
+        if(fields.Length is 3 or 4 && fields[1]=="leaders" && fields[2] is "member" or "admin")
+        {
+            if(scope!="group"||directory is null||!directory.RolesVerified)return "Chưa xác minh được danh sách trưởng/phó nhóm. Không thay đổi quyền.";
+            var targets=directory.Leaders.Where(u=>u!=senderId&&u!=accountId).Distinct(StringComparer.Ordinal).OrderBy(u=>u,StringComparer.Ordinal).ToArray();
+            if(targets.Length==0)return "Không có trưởng/phó nhóm nào khác cần cấp quyền NPC.";
+            if(targets.Length>20||targets.Any(u=>!NpcDotRouting.ValidId(u)||!u.All(char.IsAsciiDigit)||Name(u,memberNames)=="thành viên được chọn"))
+                return "Chưa xác minh đủ tên hoặc số lượng trưởng/phó nhóm vượt giới hạn 20. Không thay đổi quyền.";
+            var roleName=fields[2];
+            var token=NpcDotRouting.Hash(accountId,threadId,senderId,roleName,string.Join(",",targets),
+                string.Join("|",targets.Select(u=>Name(u,memberNames))))[..12];
+            if(fields.Length==3||fields[3]!=token)
+                return $"Dự kiến cấp quyền {roleName} cho: {string.Join(", ",targets.Select(u=>Name(u,memberNames)))}.\nChưa thay đổi quyền. Để xác nhận, nhắn: /dot xác nhận cấp quyền {roleName} trưởng/phó nhóm {token}";
+            // Re-read provider roles on confirmation; changed targets/names invalidate the preview.
+            fields=["/npc","grant",string.Join(",",targets),roleName];
         }
         var verb = fields.ElementAtOrDefault(1)?.ToLowerInvariant();
         var uids = (fields.ElementAtOrDefault(2) ?? "").Split(',').Distinct(StringComparer.Ordinal).ToArray();

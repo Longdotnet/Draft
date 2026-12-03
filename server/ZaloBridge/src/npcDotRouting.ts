@@ -62,8 +62,12 @@ export function groupAdminCommand(text: string, candidate: Candidate): string | 
   }
   phrase = phrase.normalize("NFC").trim().toLowerCase().replace(/\s+/g," ")
     .replace(/^(?:\/(?:npc|dot)\s+|(?:npc|bott)(?:\s+ơi)?[,:]?\s+)/u,"").replace(/[.!?]+$/u,"").trim();
-  if (/^(?:ai đang có quyền|danh sách quyền|liệt kê quyền|permissions)$/u.test(phrase))
-    return "/npc permissions";
+  const list=/^(?:ai đang có quyền|(?:cho xem |xem )?(?:danh sách|liệt kê) (?:cấp )?quyền|permissions)(?: (member|admin))?$/u.exec(phrase);
+  if(list)return "/npc permissions"+(list[1]?" "+list[1]:"");
+  const leaders=/^(?:cấp quyền(?: (member|admin))? cho (?:tất cả )?trưởng\s*(?:\/|và)\s*phó nhóm)$/u.exec(phrase);
+  if(leaders&&targets.length===0)return "/npc leaders "+(leaders[1]??"member");
+  const confirm=/^xác nhận cấp quyền (member|admin) (?:cho )?trưởng\s*(?:\/|và)\s*phó nhóm ([a-f0-9]{12})$/u.exec(phrase);
+  if(confirm&&targets.length===0)return "/npc leaders "+confirm[1]+" "+confirm[2];
   if (/^(?:hướng dẫn (?:cấp quyền|phân quyền|quản lý quyền)|cách cấp quyền|quản lý quyền|quyền)$/u.test(phrase)) return "/npc help";
   const grant = /^cấp quyền(?:\s+(admin|member))?(?:\s+cho)?$/u.exec(phrase);
   const revoke = /^(?:thu hồi|gỡ|xóa)(?: toàn bộ)? quyền(?:\s+cho|\s+của)?$/u.test(phrase);

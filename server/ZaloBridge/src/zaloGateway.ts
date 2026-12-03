@@ -15,7 +15,7 @@ import {
 } from "./listenerReplacement.js";
 import { wrapProviderReadApi } from "./providerApiBoundary.js";
 import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
-import { consumesNpcCandidate, isNpcPrivateTarget, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
+import { consumesNpcCandidate, isNpcPrivateTarget, npcDotSettings, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
 import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
 import { createNpcPollWithApi, npcPollMemberIds, type NpcPollInput } from "./npcPoll.js";
 import { buildNpcMentions, type NpcRichReply } from "./npcRichReply.js";
@@ -968,6 +968,36 @@ export async function executeNpcGroupAction(request:NpcAction):Promise<NpcAction
     catch{return {status:"rejected",reason:"membership_directory_unavailable"};}
   }
   if(!ids.has(actorId))return {status:"rejected",reason:"actor_membership_unverified"};
+  // Internal owner-only permission reads. Use the already-connected SDK, not a
+  // second login; never expose this directory through a model-callable action.
+  if(request.action==="permission_directory"){
+    const settings=npcDotSettings();
+    if(!request.allowAdmin||actorId!==settings.ownerId||accountId!==settings.accountId||
+      Object.keys(request.args).length!==0)return {status:"rejected",reason:"owner_required"};
+    const ownId=normalizeMemberId(api.getOwnId());
+    const creator=normalizeMemberId(group.creatorId);
+    const admins=Array.isArray(group.adminIds)?group.adminIds.map(normalizeMemberId):[];
+    const leaders=[...new Set([creator,...admins])].filter(x=>/^[1-9]\d{0,159}$/.test(x));
+    let seeds=membersFromCurrentList(group.currentMems);
+    const expected=Number(group.totalMember??0);
+    if(expected>ids.size+(ids.has(ownId)?0:1)||Number(group.hasMoreMember??0)>0){
+      try{const linked=await getMembersFromGroupLink(api,groupId);
+        for(const m of linked.members)ids.add(m.zaloUserId);
+        seeds=[...new Map([...seeds,...linked.members].map(m=>[m.zaloUserId,m])).values()];
+      }catch{/* partial directory is reported, not invented */}
+    }
+    if(creator&&leaders.includes(creator))ids.add(creator);
+    const targets=[...ids].filter(x=>x!==ownId);
+    if(targets.length>1000)return {status:"rejected",reason:"directory_too_large"};
+    const members=await resolveMembers(api,targets,seeds.filter(m=>m.displayName.trim()&&!/^Zalo \d+$/u.test(m.displayName)));
+    const labels=npcOriginalMessages.displayNames(accountId,groupId,actorId,request.messageId);
+    if(activeListeners.get(accountId)!==listener||Date.now()>=deadlineUnixSeconds*1000)return {status:"rejected",reason:"deadline_expired"};
+    const verifiedRoles=!!creator&&Array.isArray(group.adminIds)&&admins.every(x=>/^[1-9]\d{0,159}$/.test(x))&&leaders.includes(creator)&&leaders.every(x=>x===ownId||ids.has(x));
+    const complete=expected>0&&ids.size+(ids.has(ownId)?0:1)>=expected;
+    console.info("[NPC] permission directory",{count:members.length,complete,rolesVerified:verifiedRoles});
+    return {status:"ok",data:{members:members.map(m=>({uid:m.zaloUserId,name:/^Zalo \d+$/u.test(m.displayName)?labels.get(m.zaloUserId)??m.displayName:m.displayName})),
+      complete,leaders,rolesVerified:verifiedRoles}};
+  }
   const original=npcOriginalMessages.get(accountId,groupId,actorId,request.messageId);
   // The existing listener is a governed SDK proxy. Reads are individually paced;
   // only mutations acquire the outer provider lock, never nested read locks.

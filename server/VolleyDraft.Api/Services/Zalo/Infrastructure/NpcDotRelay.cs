@@ -18,22 +18,21 @@ public sealed class NpcDotRelay(
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     private bool PerformanceV2 => configuration.GetValue("NpcDot:PerformanceV2", true);
 
-    private async Task<IReadOnlyDictionary<string,string>?> ReadAdminMemberNamesAsync(NpcDotJob job, string command, CancellationToken ct)
+    private async Task<NpcDotAccess.PermissionDirectory?> ReadAdminMemberNamesAsync(NpcDotJob job, string command, CancellationToken ct)
     {
         if (job.Scope != "group" || !NpcDotRouting.IsOwner(configuration, job.AccountId, job.SenderId) ||
             !(command.StartsWith("/npc grant ", StringComparison.Ordinal) ||
-              command.StartsWith("/npc revoke ", StringComparison.Ordinal) || command == "/npc permissions")) return null;
+              command.StartsWith("/npc revoke ", StringComparison.Ordinal) || command.StartsWith("/npc permissions",StringComparison.Ordinal) ||
+              command.StartsWith("/npc leaders ",StringComparison.Ordinal))) return null;
         try
         {
-            var encrypted = await db.ZaloConnections.AsNoTracking()
-                .Where(x => x.AccountZaloId == job.AccountId && x.Status == ZaloConnectionStatus.Connected)
-                .OrderByDescending(x => x.UpdatedAt).Select(x => x.EncryptedCredentials).FirstOrDefaultAsync(ct);
-            if (string.IsNullOrEmpty(encrypted)) return null;
-            using var credentials = JsonDocument.Parse(protector.Unprotect(encrypted));
-            var directory = await zalo.GetGroupMemberDirectoryAsync(credentials.RootElement, job.ThreadId, ct);
-            if (directory.GroupId != job.ThreadId) return null;
-            return directory.Members.GroupBy(x => x.ZaloUserId, StringComparer.Ordinal)
-                .ToDictionary(g => g.Key, g => g.First().DisplayName ?? "", StringComparer.Ordinal);
+            var result=await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
+                "permission_directory",JsonSerializer.SerializeToElement(new{}),true,Now+45,ct);
+            if(result.Status!="ok"||result.Data is not JsonElement data)return null;
+            return new(data.GetProperty("members").EnumerateArray().ToDictionary(x=>x.GetProperty("uid").GetString()!,
+                x=>x.GetProperty("name").GetString()??"",StringComparer.Ordinal),
+                data.GetProperty("complete").GetBoolean(),data.GetProperty("leaders").EnumerateArray().Select(x=>x.GetString()!).ToArray(),
+                data.GetProperty("rolesVerified").GetBoolean());
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -197,7 +196,7 @@ public sealed class NpcDotRelay(
                         : stored.StartsWith("\0npc-admin:", StringComparison.Ordinal)
                             ? await accessService.ExecuteCommandAsync(job.AccountId, job.SenderId, job.Scope,
                                 job.ThreadId, job.Id, stored[11..], ct,
-                                await ReadAdminMemberNamesAsync(job, stored[11..], ct))
+                                directory:await ReadAdminMemberNamesAsync(job, stored[11..], ct))
                             : "NPC đã nhận yêu cầu, nhưng Dot dành cho group chưa được kết nối. Mình không chuyển sang AI khác.";
                     job.ReplyCipher = protector.Protect(result);
                     job.TextCipher = null;

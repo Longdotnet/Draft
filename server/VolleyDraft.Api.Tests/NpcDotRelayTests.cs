@@ -345,6 +345,16 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         var remoteCalls = 0;
         using var provider = new HttpClient(new DelegateHandler(async request =>
         {
+            if(request.RequestUri!.AbsolutePath=="/v1/npc-group-actions")
+            {
+                var directoryRequest=await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+                Assert.Equal("permission_directory",directoryRequest.GetProperty("action").GetString());
+                Assert.Equal("new-group",directoryRequest.GetProperty("groupId").GetString());
+                return Json(new {status="ok",data=new {
+                    members=new[]{new{uid="owner",name="Người quản trị"},new{uid="123456",name="Pin"},
+                        new{uid="234567",name="Fun"},new{uid="345678",name="Long"}},
+                    complete=true,leaders=new[]{"owner","234567","345678"},rolesVerified=true}});
+            }
             Assert.Equal("/v1/group-messages", request.RequestUri!.AbsolutePath);
             var payload = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
             Assert.Equal("new-group", payload.GetProperty("groupId").GetString());
@@ -387,6 +397,8 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         Assert.True(await relay.RunOneAsync(ct));
         Assert.True(await relay.RunOneAsync(ct));
         Assert.Contains("Đã cấp quyền member", sent.Last());
+        Assert.Contains("Fun",sent.Last());
+        Assert.Contains("Long",sent.Last());
         Assert.DoesNotContain("234567", sent.Last());
         Assert.DoesNotContain("345678", sent.Last());
         Assert.NotNull(await access.ResolveAsync(member with { SenderId = "234567" }, ct));
@@ -396,6 +408,25 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         Assert.True(await relay.RunOneAsync(ct));
         Assert.Null(await access.ResolveAsync(member with { SenderId = "234567" }, ct));
         Assert.Null(await access.ResolveAsync(member with { SenderId = "345678" }, ct));
+        var incomplete=await access.ExecuteCommandAsync("bot","owner","group","new-group","list2","/npc permissions",ct,
+            new Dictionary<string,string>());
+        Assert.Contains("1 quyền đã lưu",incomplete);
+        Assert.DoesNotContain("123456",incomplete);
+        var leadership=new NpcDotAccess.PermissionDirectory(new Dictionary<string,string>{{"owner","Owner"},{"234567","Fun"},{"345678","Long"}},
+            true,["owner","234567","345678"],true);
+        var preview=await access.ExecuteCommandAsync("bot","owner","group","new-group","preview","/npc leaders admin",ct,directory:leadership);
+        Assert.Contains("Fun, Long",preview);
+        Assert.Contains("Chưa thay đổi quyền",preview);
+        Assert.Null(await access.ResolveAsync(member with {SenderId="234567"},ct));
+        var token=preview.Split(' ').Last();
+        Assert.Contains("Không có quyền",await access.ExecuteCommandAsync("bot","123456","group","new-group","unauthorized","/npc leaders admin "+token,ct,directory:leadership));
+        var changed=await access.ExecuteCommandAsync("bot","owner","group","new-group","changed","/npc leaders admin "+token,ct,
+            directory:leadership with{Leaders=["owner","234567"]});
+        Assert.Contains("Chưa thay đổi quyền",changed);
+        Assert.Null(await access.ResolveAsync(member with {SenderId="234567"},ct));
+        var granted=await access.ExecuteCommandAsync("bot","owner","group","new-group","confirm","/npc leaders admin "+token,ct,directory:leadership);
+        Assert.Contains("Đã cấp quyền admin cho Fun, Long",granted);
+        Assert.Equal("admin",(await access.ResolveAsync(member with {SenderId="234567"},ct))!.Role);
         await using var reopened = new VolleyDraftDbContext(options);
         Assert.NotNull(await new NpcDotAccess(reopened, config).ResolveAsync(member, ct));
     }

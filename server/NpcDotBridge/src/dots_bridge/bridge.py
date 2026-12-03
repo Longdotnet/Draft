@@ -433,7 +433,10 @@ class DotsBridge:
             event_metadata["npc_permission_help"] = (
                 "NPC grants are managed by Super Admin directly in Zalo group via backend commands, "
                 "not MCP mutations: /dot cấp quyền member cho @Tên; /dot cấp quyền admin cho @Tên; "
-                "/dot gỡ quyền @Tên; /dot danh sách quyền. Select actual Zalo mentions; do not expose UIDs. "
+                "/dot gỡ quyền @Tên; /dot danh sách quyền; /dot danh sách cấp quyền member. "
+                "For bulk grants to verified Zalo group leaders/deputies use /dot cấp quyền member cho trưởng/phó nhóm "
+                "(or admin); backend previews names and gives a confirmation command. Do not bypass that approval. "
+                "Select actual Zalo mentions; do not expose UIDs. "
                 "Grants apply to the NPC account, not Zalo group administrator roles. "
                 "Never claim a permission mutation without backend confirmation."
             )

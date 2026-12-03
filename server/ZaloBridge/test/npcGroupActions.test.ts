@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {executeNpcActionWithApi, NpcOriginalCache, validateFileInput, type NpcAction, type NpcActionApi} from "../src/npcGroupActions.js";
+import {bytesFrom,executeNpcActionWithApi, NpcOriginalCache, validateFileInput, type NpcAction, type NpcActionApi} from "../src/npcGroupActions.js";
 import {NpcObservedHistory} from "../src/npcObservedHistory.js";
 const request:NpcAction={accountId:"100",groupId:"200",actorId:"300",messageId:"400",action:"react",args:{reaction:"heart"},allowAdmin:true,deadlineUnixSeconds:Math.floor(Date.now()/1000)+180};
 const raw={msgId:"400",cliMsgId:"401",uidFrom:"300",msgType:"webchat",ts:String(Date.now()),content:"test",ttl:0};
@@ -51,6 +51,17 @@ test("video and voice use provider upload receipts rather than invented media UR
   assert.equal((await exec("send_voice",{base64})).receiptId,"88");
   assert.equal((await exec("send_voice",{url:"https://127.0.0.1/a.m4a"})).status,"rejected");
   assert.equal(uploads.length,3);
+});
+
+test("media download accepts binary CDN header without changing URL case, rejects HTML and oversize",async()=>{
+  const url="https://raw.githubusercontent.com/Test/Media/main/Test.mp4";
+  const bytes=Buffer.from("000000186674797069736f6d00000000","hex");
+  assert.deepEqual(await bytesFrom({url},"video/mp4",async(u,o)=>{
+    assert.equal(String(u),url);assert.equal(o?.redirect,"error");
+    return new Response(new Uint8Array(bytes),{headers:{"content-type":"application/octet-stream"}});
+  }),bytes);
+  await assert.rejects(bytesFrom({url},"video/mp4",async()=>new Response("html",{headers:{"content-type":"text/html"}})),/media_content_type_unsupported/);
+  await assert.rejects(bytesFrom({url},"video/mp4",async()=>new Response(new Uint8Array(bytes),{headers:{"content-length":"20971521"}})),/media_size_limit/);
 });
 
 test("reminder reads normalize provider data and distinguish empty from malformed",async()=>{

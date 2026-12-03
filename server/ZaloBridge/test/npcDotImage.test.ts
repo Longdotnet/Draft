@@ -31,6 +31,8 @@ test("NPC public image download validates origin, redirect policy, MIME and boun
     await assert.rejects(loadNpcDotImage(url, mockFetch), /origin not allowed/);
   }
   assert.equal(calls, 1);
+  assert.deepEqual((await loadNpcDotImage(publicUrl,async()=>new Response(new Uint8Array(png),{headers:{"content-type":"application/octet-stream"}}))).data,png);
+  await assert.rejects(loadNpcDotImage(publicUrl,async()=>new Response("<html>bad</html>",{headers:{"content-type":"application/octet-stream"}})),/does not match/);
   await assert.rejects(loadNpcDotImage(publicUrl, async () => new Response("not an image", { headers: { "content-type": "image/png" } })), /does not match/);
   await assert.rejects(loadNpcDotImage(publicUrl, async () => new Response(new Uint8Array(20 * 1024 * 1024 + 1), { headers: { "content-type": "image/png" } })), /size limit/);
   const large = Buffer.concat([png,Buffer.alloc(6*1024*1024)]);

@@ -1,11 +1,11 @@
-import { normalizeId, normalizePoll } from "./pollLogic.js";
+import { normalizeId, normalizeMemberId, normalizePoll } from "./pollLogic.js";
 import { loadNpcDotImage } from "./npcDotImage.js";
 import { TextDecoder } from "node:util";
 import { npcHistoryText } from "./npcObservedHistory.js";
 import { isZaloRateLimitError, upstreamErrorCode } from "./bridgeErrors.js";
 import { isHistoryEndpointUnavailable } from "./messageHistoryLogic.js";
 
-export const npcActionKinds = ["react","quote_reply","list_polls","read_poll","vote_poll","create_reminder","list_reminders","send_file","send_video","send_voice","group_history","verify_membership","scheduled_text"] as const;
+export const npcActionKinds = ["react","quote_reply","list_polls","read_poll","vote_poll","create_reminder","list_reminders","send_file","send_video","send_voice","group_history","verify_membership","scheduled_text","permission_directory"] as const;
 export type NpcActionKind = typeof npcActionKinds[number];
 export type NpcAction = {accountId:string;groupId:string;actorId:string;messageId:string;action:NpcActionKind;
   args:Record<string,unknown>;allowAdmin:boolean;deadlineUnixSeconds:number};
@@ -62,7 +62,7 @@ export function normalizeNpcGroupAction(v:unknown):NpcAction|null {
 
 // Only real addressed group messages; never accept an invented quote or reaction destination.
 export class NpcOriginalCache {
-  private entries=new Map<string,{expires:number;original:NpcOriginal}>();
+  private entries=new Map<string,{expires:number;original:NpcOriginal;names:Map<string,string>}>();
   private key(account:string,group:string,actor:string,message:string){return JSON.stringify([account,group,actor,message]);}
   remember(account:string,group:string,actor:string,message:string,raw:Record<string,unknown>){
     const msgId=normalizeId(raw.msgId),cliMsgId=normalizeId(raw.cliMsgId),uidFrom=normalizeId(raw.uidFrom);
@@ -75,9 +75,19 @@ export class NpcOriginalCache {
     const now=Date.now();
     for(const [k,v] of this.entries)if(v.expires<=now)this.entries.delete(k);
     if(this.entries.size>=1000){const first=this.entries.keys().next().value;if(first)this.entries.delete(first);}
-    this.entries.set(this.key(account,group,actor,message),{original,expires:now+10*60_000});
+    const names=new Map<string,string>();
+    if(typeof raw.dName==="string"&&raw.dName.trim())names.set(actor,raw.dName.trim().slice(0,100));
+    // Native mention spans are display labels only; they never establish ACL.
+    if(typeof raw.content==="string"&&Array.isArray(raw.mentions))for(const m of raw.mentions.slice(0,20)){
+      if(!record(m)||!Number.isInteger(m.pos)||!Number.isInteger(m.len))continue;
+      const uid=normalizeMemberId(m.uid),pos=Number(m.pos),len=Number(m.len);
+      if(!id(uid)||pos<0||len<2||pos+len>raw.content.length||raw.content[pos]!=="@")continue;
+      names.set(uid,raw.content.slice(pos+1,pos+len).trim().slice(0,100));
+    }
+    this.entries.set(this.key(account,group,actor,message),{original,names,expires:now+10*60_000});
   }
   get(a:string,g:string,u:string,m:string){const item=this.entries.get(this.key(a,g,u,m));return item&&item.expires>Date.now()?item.original:undefined;}
+  displayNames(a:string,g:string,u:string,m:string){const item=this.entries.get(this.key(a,g,u,m));return item&&item.expires>Date.now()?item.names:new Map<string,string>();}
 }
 function summarizePoll(raw:Record<string,unknown>){
   const p=normalizePoll(raw);
@@ -99,7 +109,7 @@ async function groupPolls(api:NpcActionApi,groupId:string,pollBoardType:number){
   return {polls,complete};
 }
 // Model media is never passed as a local filename or unchecked URL to zca-js.
-async function bytesFrom(args:Record<string,unknown>,mime:string):Promise<Buffer>{
+export async function bytesFrom(args:Record<string,unknown>,mime:string,fetcher:typeof fetch=fetch):Promise<Buffer>{
   const enc=args.base64,source=args.url;
   if((enc===undefined)===(source===undefined))throw new Error("media_source_invalid");
   if(typeof enc==="string"){
@@ -110,12 +120,15 @@ async function bytesFrom(args:Record<string,unknown>,mime:string):Promise<Buffer
   const url=new URL(source);
   if(url.protocol!=="https:"||url.username||url.password||url.port||!mediaHosts.has(url.hostname)||
     url.hostname==="images.ctfassets.net"&&!url.pathname.startsWith("/kftzwdyauwt9/"))throw new Error("media_source_invalid");
-  const r=await fetch(url,{redirect:"error",signal:AbortSignal.timeout(30000)});
-  if(!r.ok||!r.body||r.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase()!==mime||
-    Number(r.headers.get("content-length"))>20*1024*1024){await r.body?.cancel();throw new Error("media_download_invalid");}
+  const r=await fetcher(url,{redirect:"error",signal:AbortSignal.timeout(30000)});
+  const type=(r.headers.get("content-type")??"").split(";")[0]!.trim().toLowerCase();
+  if(!r.ok||!r.body){await r.body?.cancel();throw new Error("media_http_unavailable");}
+  if(type!==mime&&!["","application/octet-stream","binary/octet-stream"].includes(type)){
+    await r.body.cancel();throw new Error("media_content_type_unsupported");}
+  if(Number(r.headers.get("content-length"))>20*1024*1024){await r.body.cancel();throw new Error("media_size_limit");}
   const reader=r.body.getReader(),chunks:Buffer[]=[];let n=0;
   try{for(;;){const {done,value}=await reader.read();if(done)break;n+=value.byteLength;
-    if(n>20*1024*1024)throw new Error("media_download_invalid");chunks.push(Buffer.from(value));}}
+    if(n>20*1024*1024)throw new Error("media_size_limit");chunks.push(Buffer.from(value));}}
   finally{await reader.cancel();reader.releaseLock();}
   if(!n)throw new Error("media_download_invalid");return Buffer.concat(chunks,n);
 }
@@ -263,9 +276,9 @@ export async function executeNpcActionWithApi(api:NpcActionApi,request:NpcAction
       ![a.duration_ms,a.width,a.height].every(v=>typeof v==="number"&&Number.isSafeInteger(v)&&v>0&&v<=600000)||
       Number(a.width)>4096||Number(a.height)>4096))return reject("invalid_video");
     let bytes:Buffer,thumb:Attachment|undefined;
-    try{bytes=await bytesFrom(a,video?"video/mp4":"audio/mp4");if(!validMp4(bytes))return reject("invalid_media_bytes");
-      if(video)thumb=await loadNpcDotImage(a.thumbnail as string);
-    }catch{return reject("media_unavailable_or_invalid");}
+    try{bytes=await bytesFrom(a,video?"video/mp4":"audio/mp4");if(!validMp4(bytes))return reject("invalid_media_bytes");}
+    catch(e){const reason=e instanceof Error?e.message:"";return reject(["media_http_unavailable","media_content_type_unsupported","media_size_limit","media_source_invalid"].includes(reason)?reason:"media_download_failed");}
+    if(video){try{thumb=await loadNpcDotImage(a.thumbnail as string);}catch{return reject("video_thumbnail_unavailable_or_invalid");}}
     return runMutation(async()=>{
       const uploaded=await api.uploadAttachment(file(bytes,video?"npc-video.mp4":"npc-voice.m4a"),groupId,1);
       const source=uploaded.find(r=>r.fileType===(video?"video":"others"))?.fileUrl;
