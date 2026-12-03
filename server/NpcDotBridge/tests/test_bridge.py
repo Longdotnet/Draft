@@ -149,6 +149,37 @@ async def test_group_only_channel_and_scope_are_fenced_across_restart(settings, 
         await bridge.close()
 
 
+async def test_group_submit_is_atomic_on_subscription_removal_and_duplicate_requests(settings, callback, monkeypatch):
+    settings.group_only = True
+    bridge = DotsBridge(settings, webhook_post=callback)
+    try:
+        await subscribe(bridge, channel="npc-group")
+        original = bridge.store.insert_message
+        async def remove_before_insert(message, **kwargs):
+            await bridge.unsubscribe(subscription_params(channel="npc-group"), bridge.owner_user_id)
+            return await original(message, **kwargs)
+        monkeypatch.setattr(bridge.store, "insert_message", remove_before_insert)
+        async def send(scope, text="hello"):
+            return await bridge.send_message(text, channel="npc-group", idempotency_key="same",
+                metadata={"source":"zalo-group","group_scope":scope,
+                    "actor_role":"super_admin","actor_scope":"a"*64})
+        with pytest.raises(BridgeError) as exc:
+            await send("a"*64)
+        assert exc.value.code == "no_subscription"
+        monkeypatch.setattr(bridge.store, "insert_message", original)
+        await subscribe(bridge, channel="npc-group")
+        first, second = await asyncio.gather(send("b"*64), send("b"*64))
+        assert first["request_id"] == second["request_id"]
+        with pytest.raises(BridgeError) as exc:
+            await send("b"*64, "different")
+        assert exc.value.code == "idempotency_conflict"
+        assert await bridge.process_next()
+        assert not await bridge.process_next()
+        assert len(callback.events) == 1
+    finally:
+        await bridge.close()
+
+
 @pytest.mark.parametrize(
     "failure",
     [

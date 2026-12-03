@@ -223,21 +223,18 @@ class Store:
                 "storage_error", "Could not decrypt a stored subscription.", 500
             ) from None
 
-    async def bind_group_scope(self, scope: str, is_owner: bool) -> None:
+    @staticmethod
+    def _bind_group_scope(db, scope: str, is_owner: bool) -> None:
         """Pin an isolated group runtime to its first authorized owner turn.
 
         Never rebind on restart, revocation, or a message from another group.
         The scope is a hash supplied only by the authenticated Draft app API.
         """
-        def bind(db):
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT value FROM bridge_meta WHERE key='npc_group_scope'").fetchone()
-            if row is None and is_owner:
-                db.execute("INSERT INTO bridge_meta VALUES ('npc_group_scope', ?)", (scope.encode("ascii"),))
-            elif row is None or row[0] != scope.encode("ascii"):
-                raise BridgeError("group_scope_not_allowed", "This Dot is not bound to this group.", 403)
-            db.commit()
-        await self.run(bind)
+        row = db.execute("SELECT value FROM bridge_meta WHERE key='npc_group_scope'").fetchone()
+        if row is None and is_owner:
+            db.execute("INSERT INTO bridge_meta VALUES ('npc_group_scope', ?)", (scope.encode("ascii"),))
+        elif row is None or row[0] != scope.encode("ascii"):
+            raise BridgeError("group_scope_not_allowed", "This Dot is not bound to this group.", 403)
 
     async def subscription(self, subscription_id: str) -> dict | None:
         def query(db):
@@ -329,7 +326,7 @@ class Store:
 
         return await self.run(query)
 
-    async def insert_message(self, message: dict) -> dict:
+    async def insert_message(self, message: dict, *, group: tuple[str, str, bool] | None = None) -> dict:
         def insert(db):
             # Serialize idempotency lookup and insert against other submitters.
             db.execute("BEGIN IMMEDIATE")
@@ -339,18 +336,35 @@ class Store:
                 ).fetchone()
                 if row:
                     return dict(row)
+            values = message.copy()
+            if group is not None:
+                owner, scope, is_owner = group
+                # Select an active subscription and bind the group in the same
+                # durable transaction as the insert. No preflight race or
+                # extra serialized Postgres image reads/writes.
+                matches = db.execute(
+                    "SELECT id FROM subscriptions WHERE owner=? AND channel=? AND expires_at>? "
+                    "AND (? IS NULL OR id=?) LIMIT 2",
+                    (owner, values["channel"], time.time(), values["subscription_id"], values["subscription_id"]),
+                ).fetchall()
+                if not matches:
+                    raise BridgeError("no_subscription", "Create an active dots subscription for this channel first.", 409)
+                if len(matches) > 1:
+                    raise BridgeError("subscription_required", "Multiple dots match; supply subscription_id.", 409)
+                self._bind_group_scope(db, scope, is_owner)
+                values["subscription_id"] = matches[0]["id"]
             subscription = db.execute(
                 "SELECT id FROM subscriptions WHERE id=? AND expires_at>?",
-                (message["subscription_id"], time.time()),
+                (values["subscription_id"], time.time()),
             ).fetchone()
             if not subscription:
                 raise BridgeError(
                     "no_subscription", "The selected dots subscription is no longer active.", 409
                 )
-            columns = ",".join(message)
-            placeholders = ",".join("?" for _ in message)
+            columns = ",".join(values)
+            placeholders = ",".join("?" for _ in values)
             db.execute(
-                f"INSERT INTO messages ({columns}) VALUES ({placeholders})", tuple(message.values())
+                f"INSERT INTO messages ({columns}) VALUES ({placeholders})", tuple(values.values())
             )
             return dict(
                 db.execute(

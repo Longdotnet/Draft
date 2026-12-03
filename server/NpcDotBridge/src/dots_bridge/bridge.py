@@ -367,27 +367,26 @@ class DotsBridge:
                 "invalid_metadata", "metadata must contain finite JSON values.", 422
             ) from None
         fingerprint = hashlib.sha256(canonical_bytes).hexdigest()
-        if message.idempotency_key:
-            existing = await self.store.by_idempotency_key(message.idempotency_key)
-            if existing:
-                return self._check_idempotency(existing, fingerprint)
-        subscriptions = await self.store.subscriptions(self.owner_user_id)
-        matches = [
-            s
-            for s in subscriptions
-            if s["channel"] == message.channel
-            and (message.subscription_id is None or s["id"] == message.subscription_id)
-        ]
-        if not matches:
-            raise BridgeError(
-                "no_subscription", "Create an active dots subscription for this channel first.", 409
-            )
-        if len(matches) > 1:
-            raise BridgeError(
-                "subscription_required", "Multiple dots match; supply subscription_id.", 409
-            )
-        if self.settings.group_only:
-            await self.store.bind_group_scope(scope, role == "super_admin")
+        subscription_id = message.subscription_id
+        if not self.settings.group_only:
+            if message.idempotency_key:
+                existing = await self.store.by_idempotency_key(message.idempotency_key)
+                if existing:
+                    return self._check_idempotency(existing, fingerprint)
+            subscriptions = await self.store.subscriptions(self.owner_user_id)
+            matches = [
+                s for s in subscriptions if s["channel"] == message.channel
+                and (subscription_id is None or s["id"] == subscription_id)
+            ]
+            if not matches:
+                raise BridgeError(
+                    "no_subscription", "Create an active dots subscription for this channel first.", 409
+                )
+            if len(matches) > 1:
+                raise BridgeError(
+                    "subscription_required", "Multiple dots match; supply subscription_id.", 409
+                )
+            subscription_id = matches[0]["id"]
         now = time.time()
         request_id, event_id = "req_" + uuid4().hex, "evt_" + uuid4().hex
         event_metadata = message.metadata
@@ -437,11 +436,10 @@ class DotsBridge:
         event_json = json.dumps(event, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(event_json.encode()) > 262144:
             raise BridgeError("message_too_large", "Serialized event exceeds 256 KiB.", 413)
-        row = await self.store.insert_message(
-            {
+        values = {
                 "request_id": request_id,
                 "event_id": event_id,
-                "subscription_id": matches[0]["id"],
+                "subscription_id": subscription_id,
                 "channel": message.channel,
                 "text": message.text,
                 "metadata": json.dumps(message.metadata, ensure_ascii=False, allow_nan=False),
@@ -451,8 +449,11 @@ class DotsBridge:
                 "idempotency_key": message.idempotency_key,
                 "fingerprint": fingerprint,
                 "event": event_json,
-            }
-        )
+        }
+        if self.settings.group_only:
+            row = await self.store.insert_message(values, group=(self.owner_user_id, scope, role == "super_admin"))
+        else:
+            row = await self.store.insert_message(values)
         result = self._check_idempotency(row, fingerprint)
         self._wake.set()
         return result
@@ -490,6 +491,8 @@ class DotsBridge:
     async def reply_to_app(self, request_id: str, text: str) -> dict:
         if not isinstance(text, str) or not text.strip() or len(text) > 64000:
             raise BridgeError("invalid_reply", "Reply must contain 1–64000 characters.", 422)
+        if isinstance(request_id, str) and re.fullmatch(r"req_[a-f0-9]{32}", request_id):
+            logger.info("NPC latency request=%s stage=reply_tool_entered utc_ms=%d", request_id, int(time.time() * 1000))
         return await self._save_final_reply(request_id, text)
 
     async def reply_with_image(self, request_id: str, caption: str, *, text: str = "",
@@ -545,7 +548,7 @@ class DotsBridge:
         row = await self.store.save_reply(request_id, text)
         self._receiver.notify()
         self._notify_change()
-        logger.info("NPC latency request=%s stage=reply_committed utc_ms=%d", request_id, int(row["replied_at"] * 1000))
+        logger.info("NPC latency request=%s stage=reply_committed utc_ms=%d", request_id, int(time.time() * 1000))
         return {
             "request_id": row["request_id"],
             "reply": row["reply"],
@@ -668,9 +671,11 @@ class DotsBridge:
                 json.loads(row["event"]),
                 old_secret=old_secret,
             )
+            logger.info("NPC latency request=%s stage=callback_started utc_ms=%d", row["request_id"], int(time.time() * 1000))
             response = await self.webhook_post(destination["url"], body, headers)
             status_code = response.status_code
             if response.is_success:
+                logger.info("NPC latency request=%s stage=callback_http_accepted utc_ms=%d", row["request_id"], int(time.time() * 1000))
                 await self.store.delivery_result(
                     row["request_id"], "accepted", status_code, None, time.time()
                 )
