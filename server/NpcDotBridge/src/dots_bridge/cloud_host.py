@@ -37,6 +37,7 @@ def runtime_config():
         allow_indefinite_subscriptions=True,
         worker_interval_seconds=5.0,
         group_only=group,
+        group_delivery_workers=int(os.environ.get(prefix + "GROUP_DELIVERY_WORKERS", "4")),
     )
     namespace = {"personal": "npc-personal-v1", "group": "npc-group-v1",
                  "group-inplace": "npc-group-inplace-v1"}[profile]

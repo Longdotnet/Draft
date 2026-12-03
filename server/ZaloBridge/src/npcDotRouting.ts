@@ -80,7 +80,7 @@ export function consumesNpcCandidate(event: NpcDotEvent, accepted: boolean, conf
 // Only unambiguous follow-up cues are considered without an explicit address.
 // Draft still requires a delivered reply lease for the same actor and group.
 function followUp(text: string): boolean {
-  return /^(?:làm lại|thử lại|làm tiếp|tiếp tục|giải thích thêm|nói rõ hơn|trả lời lại|retry|try again|continue)(?=\s|[,.!?]|$)/iu.test(text.normalize("NFC").trim());
+  return /^(?:làm lại|thử lại|làm tiếp|tiếp tục|giải thích thêm|nói rõ hơn|trả lời lại|tiêu đề là|các lựa chọn là|tạo (?:poll|bình chọn)|retry|try again|continue)(?=\s|[,.!?]|$)/iu.test(text.normalize("NFC").trim());
 }
 
 function naturalInvocation(text: string): boolean {

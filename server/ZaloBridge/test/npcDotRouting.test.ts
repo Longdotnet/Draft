@@ -147,6 +147,8 @@ test("strict follow-up candidate must be checked by backend; never intercept oth
   const group = { ...dm, kind: "group" as const, threadId: "new-group", content: "làm lại coi đc k" };
   const event = selectNpcDotEvent(group, strict);
   assert.equal(event?.continuation, true);
+  assert.equal(selectNpcDotEvent({...group,content:"tiêu đề là test, các lựa chọn lần lượt là 1 và 2"},strict)?.continuation,true);
+  assert.equal(selectNpcDotEvent({...group,content:"tạo poll đc k"},strict)?.continuation,true);
   assert.equal(consumesNpcCandidate(event!, false, strict), false);
   assert.equal(consumesNpcCandidate(event!, true, strict), true);
   assert.equal(selectNpcDotEvent({...group,repliesToOther:true},strict),null);

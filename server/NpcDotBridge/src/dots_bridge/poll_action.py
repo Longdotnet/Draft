@@ -23,6 +23,11 @@ def local_poll_action(port: int, key: str):
                 if status == "created" and isinstance(poll_id, str) and re.fullmatch(r"[1-9]\d{0,30}",poll_id):
                     return {"status":"created","poll_id":poll_id}
                 if status in {"inactive","invalid","forbidden","unavailable","rejected","conflict"}:
+                    reason = value.get("reason")
+                    if status == "rejected" and reason in {"deadline_expired","group_info_unavailable",
+                            "membership_directory_unavailable","actor_membership_unverified",
+                            "request_no_longer_authorized","provider_rejected"}:
+                        return {"status":status,"reason":reason}
                     return {"status":status}
         except (httpx.HTTPError, ValueError, AttributeError):
             pass

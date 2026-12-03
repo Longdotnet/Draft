@@ -31,6 +31,7 @@ class Settings(BaseModel):
     retry_base_seconds: float = Field(default=1.0, gt=0, le=3600)
     worker_interval_seconds: float = Field(default=0.5, gt=0, le=60)
     group_only: bool = False
+    group_delivery_workers: int = Field(default=4, ge=1, le=8, strict=True)
 
     @field_validator("public_base_url")
     @classmethod

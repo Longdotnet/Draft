@@ -1,8 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeNpcPoll, createNpcPollWithApi } from "../src/npcPoll.js";
+import { normalizeNpcPoll, createNpcPollWithApi, npcPollMemberIds } from "../src/npcPoll.js";
 
 const input = {question:"Vote sân tuần này",options:["T2 18h30-21h30","T4 18h30-21h30","T6 18h30-21h30"],allowMultiChoices:true};
+test("membership accepts exact provider UIDs including versioned directory", () => {
+  const ids = npcPollMemberIds({memberIds:["100_0"],memVerList:["200_0","300","bad200","200_1"],currentMems:[{id:"400"}],adminIds:["500"]});
+  assert.deepEqual([...ids].sort(),["100","200","300","400","500"]);
+  assert.equal(ids.has("20"),false);
+});
 test("native poll validates and sends exactly the specified choices to provider", async () => {
   assert.deepEqual(normalizeNpcPoll(input),input);
   let calls=0;

@@ -80,7 +80,8 @@ public sealed class NpcPollActionTests
             Assert.True(body.GetProperty("allowMultiChoices").GetBoolean());
             if(result=="uncertain") throw new HttpRequestException("lost provider response");
             return new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(new{
-                created=result=="created",mock=false,pollId=result=="created"?"12345":null})};
+                created=result=="created",mock=false,pollId=result=="created"?"12345":null,
+                reason=result=="rejected"?"actor_membership_unverified":null})};
         })){BaseAddress=new Uri("http://localhost:3000/")};
         var service=new NpcPollAction(db,config,schema,new ZaloBridgeClient(client),NullLogger<NpcPollAction>.Instance);
         var request=new NpcPollActionRequest(owner.RequestId,"Vote sân tuần này",["T2","T4","T6"],true);
@@ -96,6 +97,7 @@ public sealed class NpcPollActionTests
         Assert.Equal("conflict",(await service.ExecuteAsync(request with{Question="Different"},ct)).Status);
         Assert.Equal(1,calls);
         Assert.Equal(result=="created"?"12345":null,first.PollId);
+        Assert.Equal(result=="rejected"?"actor_membership_unverified":null,first.Reason);
     }
 
     private sealed class Handler(Func<HttpRequestMessage,Task<HttpResponseMessage>> send):HttpMessageHandler

@@ -724,6 +724,12 @@ class DotsBridge:
         return True
 
     async def _run_worker(self):
+        count = self.settings.group_delivery_workers if self.settings.group_only else 1
+        async with asyncio.TaskGroup() as workers:
+            for i in range(count):
+                workers.create_task(self._delivery_loop(), name=f"dots-delivery-{i}")
+
+    async def _delivery_loop(self):
         while True:
             self._wake.clear()
             try:

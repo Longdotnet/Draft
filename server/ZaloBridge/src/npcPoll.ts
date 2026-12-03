@@ -1,8 +1,31 @@
+import { normalizeMemberId } from "./pollLogic.js";
+
 export type NpcPollInput = {
   question: string;
   options: string[];
   allowMultiChoices: boolean;
 };
+
+// The SDK's getmg-v2 response may include the versioned member directory
+// even when currentMems/memberIds are only a subset. Match exact normalized
+// provider UIDs; never infer identity from a name or a partial string.
+export function npcPollMemberIds(group: Record<string, unknown>): Set<string> {
+  const ids = new Set<string>();
+  for (const key of ["memberIds", "memVerList", "adminIds"]) {
+    const entries = group[key];
+    if (Array.isArray(entries)) for (const entry of entries) {
+      if (typeof entry !== "string" && typeof entry !== "bigint") continue;
+      const id = normalizeMemberId(entry);
+      if (/^[1-9]\d{0,159}$/.test(id)) ids.add(id);
+    }
+  }
+  if (Array.isArray(group.currentMems)) for (const raw of group.currentMems) {
+    if (!raw || typeof raw !== "object") continue;
+    const id = normalizeMemberId(raw.id);
+    if (/^[1-9]\d{0,159}$/.test(id)) ids.add(id);
+  }
+  return ids;
+}
 
 export function normalizeNpcPoll(value: unknown): NpcPollInput | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;

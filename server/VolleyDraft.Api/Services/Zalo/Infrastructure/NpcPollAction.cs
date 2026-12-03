@@ -23,8 +23,8 @@ internal static class NpcPollActionGate
 }
 
 public sealed record NpcPollActionRequest(string? RequestId, string? Question, string[]? Options, bool AllowMultiChoices = false);
-public sealed record NpcPollActionResult(string Status, string? PollId = null);
-internal sealed record NpcPollProviderReceipt(bool Created, bool Mock, string? PollId);
+public sealed record NpcPollActionResult(string Status, string? PollId = null, string? Reason = null);
+internal sealed record NpcPollProviderReceipt(bool Created, bool Mock, string? PollId, string? Reason = null);
 
 public sealed class NpcPollAction(
     VolleyDraftDbContext db, IConfiguration config, NpcDotSchema schema, ZaloBridgeClient zalo,
@@ -80,7 +80,8 @@ public sealed class NpcPollAction(
             receipt is null ? new("inactive") :
             receipt.PayloadHash != payloadHash ? new("conflict") :
             receipt.Status == "created" ? new("created", receipt.PollId) :
-            receipt.Status == "rejected" ? new("rejected") : new("uncertain");
+            receipt.Status == "rejected" ? new("rejected", Reason: "provider_rejected") :
+            receipt.Status.StartsWith("rejected:", StringComparison.Ordinal) ? new("rejected", Reason: receipt.Status[9..]) : new("uncertain");
 
         var existing = await FindAsync();
         if (existing is not null) return Existing(existing);
@@ -100,7 +101,7 @@ public sealed class NpcPollAction(
         {
             if (Math.Min(job.ExpiresAt, job.CreatedAt + deadline) <= Now || !await AuthorizedAsync() ||
                 !await db.NpcDotJobs.AsNoTracking().AnyAsync(x => x.Id == job.Id && x.Status == "waiting", ct))
-                status = "rejected";
+                status = "rejected:request_no_longer_authorized";
             else
             {
                 var provider = await zalo.CreateNpcGroupPollAsync(job.AccountId, job.ThreadId,
@@ -111,7 +112,10 @@ public sealed class NpcPollAction(
                     status = "created";
                     pollId = provider.PollId;
                 }
-                else if (!provider.Created && !provider.Mock) status = "rejected";
+                else if (!provider.Created && !provider.Mock)
+                    status = "rejected:" + (provider.Reason is "deadline_expired" or "group_info_unavailable" or
+                        "membership_directory_unavailable" or "actor_membership_unverified"
+                        ? provider.Reason : "provider_rejected");
             }
         }
         catch (Exception)
@@ -134,6 +138,7 @@ public sealed class NpcPollAction(
             logger.LogWarning("NPC native poll receipt persistence unavailable for job {JobId}", job.Id);
             return new("uncertain");
         }
-        return new(status, pollId);
+        logger.LogInformation("NPC native poll result job={JobId} status={Status}", job.Id, status);
+        return Existing(new Receipt(payloadHash, status, pollId));
     }
 }
