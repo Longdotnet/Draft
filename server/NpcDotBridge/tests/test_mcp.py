@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import base64
 from typing import Any
 
 import httpx
@@ -96,6 +97,35 @@ async def rpc_client(backend: Backend, *, auth=None, token=None):
                 )
 
             yield call
+
+
+@pytest.mark.asyncio
+async def test_get_message_returns_native_image_and_original_caption(monkeypatch):
+    backend = Backend()
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1X0AAAAASUVORK5CYII=")
+    url = "https://photo.talk.zdn.vn/example.png?token=test"
+    async def get_message(request_id):
+        return {"request_id": request_id, "channel": "npc-personal", "text": "Read this screenshot",
+                "metadata": {"source": "zalo-private", "image_url": url}}
+    async def read_photo(value):
+        assert value == url
+        return png, "image/png"
+    monkeypatch.setattr(backend, "get_message", get_message)
+    monkeypatch.setattr("dots_bridge.mcp.read_photo", read_photo)
+    async with rpc_client(backend) as call:
+        result = (await call("tools/call", {"name": "get_message", "arguments": {"request_id": "req_photo"}})).json()["result"]
+        assert result["structuredContent"]["text"] == "Read this screenshot"
+        assert result["structuredContent"]["image_status"] == "available"
+        assert "image_url" not in result["structuredContent"]["metadata"]
+        image = next(part for part in result["content"] if part["type"] == "image")
+        assert image["mimeType"] == "image/png"
+        assert base64.b64decode(image["data"]) == png
+        async def failed(value):
+            raise BridgeError("photo_unavailable", "The Zalo photo is unavailable.", 422)
+        monkeypatch.setattr("dots_bridge.mcp.read_photo", failed)
+        result = (await call("tools/call", {"name": "get_message", "arguments": {"request_id": "req_photo"}})).json()["result"]
+        assert result["structuredContent"]["image_status"] == "unavailable"
+        assert not any(part["type"] == "image" for part in result["content"])
 
 
 @pytest.mark.asyncio

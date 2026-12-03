@@ -508,6 +508,26 @@ async def test_native_image_reply_is_private_durable_and_idempotent(bridge, call
     assert caught.value.code == "image_route_not_allowed"
 
 
+async def test_incoming_photo_event_preserves_caption_and_keeps_url_out_of_event(bridge, callback):
+    await subscribe(bridge, channel="npc-personal")
+    url = "https://photo.talk.zdn.vn/example.jpg?token=test"
+    caption = "đọc được bức hình này k"
+    sent = await bridge.send_message(caption, channel="npc-personal",
+        metadata={"source": "zalo-private", "image_url": url}, idempotency_key="photo-1")
+    assert await bridge.process_next()
+    data = callback.events[-1]["payload"]["data"]
+    assert data["text"].startswith(caption)
+    assert "get_message" in data["text"]
+    assert data["metadata"]["has_image"] is True
+    assert "image_url" not in data["metadata"]
+    stored = await bridge.get_message(sent["request_id"])
+    assert stored["text"] == caption
+    assert stored["metadata"]["image_url"] == url
+    with pytest.raises(BridgeError) as caught:
+        await bridge.send_message(caption, channel="npc-personal", metadata={"source": "zalo-private", "image_url": "https://127.0.0.1/image.jpg"})
+    assert caught.value.code == "invalid_photo"
+
+
 async def test_concurrent_duplicate_replies_store_one_final_result(bridge):
     await subscribe(bridge)
     sent = await bridge.send_message("question")

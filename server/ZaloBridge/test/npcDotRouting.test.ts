@@ -6,6 +6,21 @@ const config = npcDotSettings({
   NPC_DOT_ENABLED: "true", NPC_DOT_ACCOUNT_ID: "bot-account",
   NPC_DOT_OWNER_ID: "owner", NPC_DOT_GROUP_ENABLED: "true", NPC_DOT_GROUP_IDS: "allowed",
 });
+
+test("private owner photo preserves caption and original CDN URL; strangers and groups cannot forward photos", () => {
+  const url = "https://photo.talk.zdn.vn/example.jpg?token=test";
+  const photo = { ...dm, msgType: "chat.photo", content: { href: url, thumb: "https://photo.talk.zdn.vn/thumb.jpg", title: "đọc được bức hình này k", description: "" } };
+  assert.deepEqual(selectNpcDotEvent(photo, config), { scope: "private", accountId: "bot-account", threadId: "owner", senderId: "owner", messageId: "1", text: "đọc được bức hình này k", imageUrl: url });
+  assert.equal(selectNpcDotEvent({ ...photo, content: { href: url } }, config)?.text, "Phân tích nội dung ảnh mình vừa gửi.");
+  assert.equal(selectNpcDotEvent({ ...photo, senderId: "stranger" }, config), null);
+  assert.equal(selectNpcDotEvent({ ...photo, kind: "group", threadId: "allowed", trackedGroup: true }, config), null);
+  for (const href of ["https://127.0.0.1/img", "https://photo.talk.zdn.vn.evil.test/img", "https://user@photo.talk.zdn.vn/img", "https://photo.talk.zdn.vn:1234/img"]) {
+    const rejected = selectNpcDotEvent({ ...photo, content: { href } }, config);
+    assert.equal(rejected?.imageUrl, undefined);
+    assert.match(rejected?.text ?? "", /không đọc được ảnh/);
+    assert.ok(!rejected?.text.includes(href));
+  }
+});
 const dm = {
   accountId: "bot-account", botId: "bot", threadId: "owner", senderId: "owner",
   messageId: "1", content: "Research this", isSelf: false, kind: "private" as const, trackedGroup: false,
@@ -41,7 +56,7 @@ test("owner link preview retains URL and text without routing arbitrary attachme
     assert.equal(selectNpcDotEvent({ ...dm, msgType, content }, config)?.text,
       "https://github.com/Longdotnet/Draft\nReview this repo\nNew feature");
   }
-  assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.photo", content }, config), null);
+  assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.photo", content }, config)?.imageUrl, undefined);
   assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.link", content: { href: "file:///secret" } }, config), null);
   assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.link", content, senderId: "stranger" }, config), null);
   assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.link", kind: "group", threadId: "allowed", trackedGroup: true,

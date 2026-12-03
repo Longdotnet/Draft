@@ -27,11 +27,20 @@ Python host. The new route is disabled unless configured on both Draft and Zalo 
   and final replies. Existing deterministic volleyball mutations stay in the
   existing bot.
 
-## Personal link previews and image replies
+## Personal link previews, incoming photos and image replies
 
 - Private owner messages accept `webchat` / `chat.link` SDK objects with a valid
   HTTP(S) `href`, retaining the URL, title and description. Other attachments
-  and group preview objects remain excluded. No image input is forwarded yet.
+  and group preview objects remain excluded, except private owner `chat.photo`.
+- A private owner photo keeps the caption and the original Zalo CDN URL in
+  the encrypted relay job. The event tells the Dot to call `get_message` with
+  the request ID. That existing read tool returns the original caption plus
+  native MCP image content (PNG/JPEG/WebP, maximum 5 MiB). No OCR-only proxy
+  or base64 text prompt is used. The CDN link is omitted from the event and
+  the tool result; only approved Zalo photo origins are fetched, without
+  redirects or cookies. If the CDN link is unsupported, unavailable or expired,
+  the Dot is instructed to report that it cannot read the image rather than
+  invent its contents. Group photos and arbitrary attachments remain excluded.
 - Prefer the MCP `reply_with_image` tool for a private Zalo request. Supply the
   request_id, caption and either a direct image_url or image_base64 with
   content_type, plus optional research text. It is the final reply, so do not

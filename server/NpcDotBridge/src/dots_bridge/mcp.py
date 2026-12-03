@@ -14,12 +14,15 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AuthProvider, require_scopes
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.extensions import MethodBinding, ServerExtension
+from fastmcp.tools.base import ToolResult
+from fastmcp.utilities.types import Image
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp_types import INVALID_PARAMS, PaginatedRequestParams, RequestParams
 from pydantic import BaseModel, ConfigDict, Field
 
 from .errors import BridgeError
+from .npc_photo import read_photo
 
 PROTOCOL_VERSION = "2026-07-28"
 
@@ -185,7 +188,7 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
     """Build the MCP endpoint used by dots, with draft webhook Events support."""
     mcp = FastMCP(
         "dots-bridge",
-        version="0.6.1",
+        version="0.6.2",
         auth=auth,
         instructions=(
             "This bridge connects its owner's application to this dot. Subscribe to "
@@ -193,6 +196,9 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "request_id and application text. When the owner has requested replies "
             "through this bridge, call reply_to_app with that request_id and your "
             "final response. get_message retrieves the original request. "
+            "When an event has metadata.has_image=true, call get_message before answering; "
+            "it returns the actual Zalo image as native MCP image content along with the caption. "
+            "Inspect it and respond to the owner's question; never infer unseen pixels. "
             "For private NPC Zalo image requests, use reply_with_image as the final reply instead. "
             "It sends real photo attachments via the Zalo relay. "
             "Only one final reply is stored per request; retry the same reply if needed. "
@@ -234,12 +240,31 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
     )
     async def get_message(
         request_id: Annotated[str, Field(min_length=1, max_length=200)],
-    ) -> dict[str, Any]:
-        """Read a bridge request by request_id, including its text and metadata."""
+    ) -> ToolResult:
+        """Read the original request and its attached Zalo image, if present.
+
+        For private Zalo photo requests, returns native image content that you can inspect
+        visually, together with the original caption. Call before answering an image request.
+        If image_status is unavailable, tell the owner you could not read it; do not guess.
+        """
         try:
-            return await bridge.get_message(request_id)
+            result = await bridge.get_message(request_id)
         except BridgeError as exc:
             raise ToolError(f"{exc.code}: {exc.message}") from None
+        metadata = result.get("metadata", {})
+        if result.get("channel") != "npc-personal" or metadata.get("source") != "zalo-private" or "image_url" not in metadata:
+            return ToolResult(structured_content=result)
+        metadata = dict(metadata)
+        url = metadata.pop("image_url")
+        result = {**result, "metadata": metadata, "has_image": True}
+        try:
+            data, mime = await read_photo(url)
+        except BridgeError as exc:
+            result.update(image_status="unavailable", image_error=exc.message)
+            return ToolResult(structured_content=result)
+        result["image_status"] = "available"
+        return ToolResult(content=[result, Image(data=data, format=mime.split("/")[1]).to_image_content()],
+                          structured_content=result)
 
     @mcp.tool(
         annotations={

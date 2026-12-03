@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace VolleyDraft.Api.Services;
 
 public sealed record NpcDotEvent(string Scope, string AccountId, string ThreadId, string SenderId,
-    string MessageId, string Text);
+    string MessageId, string Text, string? ImageUrl = null);
 
 public sealed record NpcDotRoute(Uri BaseUrl, string ApiKey, string Channel, string SubscriptionId)
 {
@@ -40,7 +40,12 @@ public static class NpcDotRouting
             personal.SubscriptionId != group.SubscriptionId ? group : null;
     }
 
-    public static bool ValidText(string? text) => !string.IsNullOrWhiteSpace(text) && text.Length <= 16000;
+    public static bool ValidText(string? text) => !string.IsNullOrWhiteSpace(text) && text.Length <= 16000 && !text.Contains('\0');
+    public static bool ValidImageUrl(string? value) => value is not null && value.Length <= 4096 &&
+        !value.Any(c => char.IsWhiteSpace(c) || c == '\\') &&
+        Uri.TryCreate(value, UriKind.Absolute, out var url) && url.Scheme == "https" && url.IsDefaultPort &&
+        url.UserInfo.Length == 0 && (url.Host == "photo.talk.zdn.vn" ||
+            System.Text.RegularExpressions.Regex.IsMatch(url.Host, @"^photo[-a-z0-9]*\.(?:talk\.)?(?:zdn\.vn|zadn\.vn)$"));
     public static bool ValidId(string? value) => !string.IsNullOrWhiteSpace(value) && value.Length <= 160 && value == value.Trim();
     public static string Hash(params string[] fields) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(fields)))).ToLowerInvariant();

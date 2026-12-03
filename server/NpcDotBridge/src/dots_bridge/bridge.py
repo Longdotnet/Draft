@@ -32,6 +32,7 @@ from .models import (
     ReceivedQuery,
     iso8601,
 )
+from .npc_photo import valid_photo_url
 from .receiver import ReceivedDispatcher
 from .store import Store, public_message
 from .webhooks import post_webhook, signed_body, signing_key, validate_url
@@ -374,6 +375,7 @@ class DotsBridge:
         now = time.time()
         request_id, event_id = "req_" + uuid4().hex, "evt_" + uuid4().hex
         event_metadata = message.metadata
+        event_text = message.text
         if message.channel == "npc-personal" and message.metadata.get("source") == "zalo-private":
             event_metadata = {**message.metadata, "reply_capability": (
                 "Zalo supports native photo attachments. For image requests call reply_with_image "
@@ -382,6 +384,17 @@ class DotsBridge:
                 "on its own line in the final text; the relay uploads the actual image. "
                 "Use image URLs, not article pages. Do not claim delivery before the relay sends it."
             )}
+            if "image_url" in message.metadata:
+                if not valid_photo_url(message.metadata["image_url"]):
+                    raise BridgeError("invalid_photo", "Unsupported Zalo photo origin.", 422)
+                event_metadata.pop("image_url", None)
+                event_metadata["has_image"] = True
+                event_metadata["image_instruction"] = (
+                    "The owner attached a real Zalo image. Call get_message(request_id) now to receive "
+                    "the actual image as MCP image content. Inspect the image and answer the owner's caption. "
+                    "If the image cannot be read, explain the failure and ask for a resend. Never guess image contents."
+                )
+                event_text += "\n\n[Ảnh đính kèm từ Zalo: gọi get_message với request_id của event để xem ảnh thật trước khi trả lời câu hỏi.]"
         event = {
             "eventId": event_id,
             "name": EVENT_NAME,
@@ -389,7 +402,7 @@ class DotsBridge:
             "cursor": None,
             "data": {
                 "request_id": request_id,
-                "text": message.text,
+                "text": event_text,
                 "channel": message.channel,
                 "metadata": event_metadata,
             },

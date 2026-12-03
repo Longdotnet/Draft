@@ -22,11 +22,14 @@ public sealed class NpcDotRelay(
     {
         var route = NpcDotRouting.Resolve(configuration, incoming);
         if (route is null || !NpcDotRouting.ValidText(incoming.Text)) return false;
+        if (incoming.ImageUrl is not null && (incoming.Scope != "private" || !NpcDotRouting.ValidImageUrl(incoming.ImageUrl))) return false;
         if (!await IsConnectedAsync(incoming.AccountId, ct)) return false;
         await schema.EnsureAsync(db, ct);
         var id = NpcDotRouting.Hash(incoming.Scope, incoming.AccountId, incoming.ThreadId, incoming.SenderId, incoming.MessageId);
-        var textHash = NpcDotRouting.Hash(incoming.Text);
-        var cipher = protector.Protect(incoming.Text);
+        var textHash = incoming.ImageUrl is null ? NpcDotRouting.Hash(incoming.Text) : NpcDotRouting.Hash(incoming.Text, incoming.ImageUrl);
+        // Keep old text jobs readable; new photo jobs store their URL inside the encrypted payload.
+        var cipher = protector.Protect(incoming.ImageUrl is null ? incoming.Text :
+            "\0npc-photo:" + JsonSerializer.Serialize(new PhotoInput(incoming.Text, incoming.ImageUrl)));
         var now = Now;
         var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "NpcDotJobs" ("Id","Scope","AccountId","ThreadId","SenderId","MessageId",
@@ -96,14 +99,19 @@ public sealed class NpcDotRelay(
                 Finish(job, "failed", "route_revoked_or_changed");
             else if (job.Status == "queued")
             {
+                var stored = protector.Unprotect(job.TextCipher!);
+                var photo = job.Scope == "private" && stored.StartsWith("\0npc-photo:", StringComparison.Ordinal)
+                    ? JsonSerializer.Deserialize<PhotoInput>(stored[11..]) : null;
+                var metadata = new Dictionary<string, string> { ["source"] = job.Scope == "group" ? "zalo-group" : "zalo-private" };
+                if (photo is not null) metadata["image_url"] = photo.ImageUrl;
                 using var request = Request(route, HttpMethod.Post, "api/messages");
                 request.Content = JsonContent.Create(new
                 {
-                    text = protector.Unprotect(job.TextCipher!),
+                    text = photo?.Text ?? stored,
                     channel = route.Channel,
                     subscription_id = route.SubscriptionId,
                     idempotency_key = job.Id,
-                    metadata = new { source = job.Scope == "group" ? "zalo-group" : "zalo-private" }
+                    metadata
                 });
                 using var client = clients.CreateClient("NpcDotBridge");
                 using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -337,6 +345,7 @@ public sealed class NpcDotRelay(
     }
 
     internal sealed record NpcReplyPart(string Text, string? ImageSource = null);
+    private sealed record PhotoInput(string Text, string ImageUrl);
 
     // Keep the encrypted durable reply, including the explicit MCP image tool. An image on its
     // own line becomes a separate private send part, with the usual delivery fence.

@@ -73,6 +73,8 @@ public sealed class NpcDotRelayTests
         var sentTexts = new List<string>();
         var sentImages = new List<string>();
         const string imageUrl = "https://upload.wikimedia.org/example.png";
+        const string incomingImageUrl = "https://photo.talk.zdn.vn/photo.jpg?token=test";
+        var incoming = includeImage ? Private with { ImageUrl = incomingImageUrl } : Private;
         var remote = new DelegateHandler(async request =>
         {
             Assert.Equal("personal.example", request.RequestUri!.Host);
@@ -83,6 +85,10 @@ public sealed class NpcDotRelayTests
                 var payload = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>();
                 Assert.Equal("Hello Dot", payload.GetProperty("text").GetString());
                 Assert.Equal("npc-personal", payload.GetProperty("channel").GetString());
+                var metadata = payload.GetProperty("metadata");
+                Assert.Equal("zalo-private", metadata.GetProperty("source").GetString());
+                if (includeImage) Assert.Equal(incomingImageUrl, metadata.GetProperty("image_url").GetString());
+                else Assert.False(metadata.TryGetProperty("image_url", out _));
                 Assert.Equal(64, payload.GetProperty("idempotency_key").GetString()!.Length);
                 return Json(new { request_id = "req_1", channel = "npc-personal", subscription_id = "sub_personal" });
             }
@@ -116,14 +122,17 @@ public sealed class NpcDotRelayTests
         await using (var ingress = new VolleyDraftDbContext(options))
         {
             var relay = Relay(ingress);
-            Assert.True(await relay.EnqueueAsync(Private, ct));
+            Assert.True(await relay.EnqueueAsync(incoming, ct));
             Assert.True(await wake.WaitAsync(TimeSpan.Zero, ct));
-            Assert.True(await relay.EnqueueAsync(Private, ct));
+            Assert.True(await relay.EnqueueAsync(incoming, ct));
             Assert.False(await wake.WaitAsync(TimeSpan.Zero, ct));
-            Assert.False(await relay.EnqueueAsync(Private with { Text = "different" }, ct));
-            Assert.False(await relay.EnqueueAsync(Private with { SenderId = "stranger" }, ct));
+            Assert.False(await relay.EnqueueAsync(incoming with { Text = "different" }, ct));
+            Assert.False(await relay.EnqueueAsync(incoming with { SenderId = "stranger" }, ct));
+            Assert.False(await relay.EnqueueAsync(incoming with { ImageUrl = "https://127.0.0.1/image.png" }, ct));
+            Assert.False(await relay.EnqueueAsync(Group with { ImageUrl = incomingImageUrl }, ct));
             var row = await ingress.NpcDotJobs.AsNoTracking().SingleAsync(ct);
             Assert.DoesNotContain("Hello Dot", row.TextCipher!);
+            Assert.DoesNotContain(incomingImageUrl, row.TextCipher!);
         }
         // Reopen scopes as a service restart would do.
         await using (var worker = new VolleyDraftDbContext(options))
