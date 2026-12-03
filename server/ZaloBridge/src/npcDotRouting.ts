@@ -51,7 +51,7 @@ export function groupAdminCommand(text: string, candidate: Candidate): string | 
   const mentions = spans.filter(m => m.uid !== candidate.botId && m.uid !== candidate.senderId &&
     /^[1-9]\d{0,159}$/.test(m.uid));
   const targets = [...new Set(mentions.map(m => m.uid))];
-  if (!/^\s*(?:\/npc\s+|(?:npc|bott)(?:\s|[,:!?]|$))/iu.test(text) &&
+  if (!/^\s*(?:\/(?:npc|dot)\s+|(?:npc|bott)(?:\s|[,:!?]|$))/iu.test(text) &&
       !spans.some(m => m.uid === candidate.botId)) return null;
   // Remove all actual mention spans before matching the command, including @NPC.
   let phrase = text;
@@ -61,12 +61,13 @@ export function groupAdminCommand(text: string, candidate: Candidate): string | 
       phrase = phrase.slice(0,m.pos) + " " + phrase.slice(m.pos+m.len);
   }
   phrase = phrase.normalize("NFC").trim().toLowerCase().replace(/\s+/g," ")
-    .replace(/^(?:\/npc\s+|(?:npc|bott)(?:\s+ơi)?[,:]?\s+)/u,"").replace(/[.!?]+$/u,"").trim();
+    .replace(/^(?:\/(?:npc|dot)\s+|(?:npc|bott)(?:\s+ơi)?[,:]?\s+)/u,"").replace(/[.!?]+$/u,"").trim();
   if (/^(?:ai đang có quyền|danh sách quyền|liệt kê quyền|permissions)$/u.test(phrase))
     return "/npc permissions";
+  if (/^(?:hướng dẫn (?:cấp quyền|phân quyền|quản lý quyền)|cách cấp quyền|quản lý quyền|quyền)$/u.test(phrase)) return "/npc help";
   const grant = /^cấp quyền(?:\s+(admin|member))?(?:\s+cho)?$/u.exec(phrase);
-  const revoke = /^thu hồi(?: toàn bộ)? quyền(?:\s+cho|\s+của)?$/u.test(phrase);
-  if (targets.length === 0 && /^(?:cấp quyền(?:\s+(?:admin|member))?(?:\s+cho)?|thu hồi(?: toàn bộ)? quyền(?:\s+cho|\s+của)?)(?:\s+(?:tui|tôi|mình))?$/u.test(phrase))
+  const revoke = /^(?:thu hồi|gỡ|xóa)(?: toàn bộ)? quyền(?:\s+cho|\s+của)?$/u.test(phrase);
+  if (targets.length === 0 && /^(?:cấp quyền(?:\s+(?:admin|member))?(?:\s+cho)?|(?:thu hồi|gỡ|xóa)(?: toàn bộ)? quyền(?:\s+cho|\s+của)?)(?:\s+(?:tui|tôi|mình))?$/u.test(phrase))
     return /(?:tui|tôi|mình)$/u.test(phrase) ? "/npc self" :
       spans.some(m => m.uid === candidate.botId) ? "/npc bot" : "/npc help";
   if ((!grant && !revoke) || targets.length === 0 || targets.length > 20) return null;

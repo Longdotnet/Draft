@@ -430,6 +430,13 @@ class DotsBridge:
             event_metadata = {**message.metadata, "native_stickers": True}
             event_metadata.update(native_mentions="reply_with_mentions", native_images="reply_with_image")
             event_metadata["chat_style"] = "Use one reply_to_app call; put distinct conversational ideas on separate lines for separate Zalo chat bubbles. Keep lists/code together."
+            event_metadata["npc_permission_help"] = (
+                "NPC grants are managed by Super Admin directly in Zalo group via backend commands, "
+                "not MCP mutations: /dot cấp quyền member cho @Tên; /dot cấp quyền admin cho @Tên; "
+                "/dot gỡ quyền @Tên; /dot danh sách quyền. Select actual Zalo mentions; do not expose UIDs. "
+                "Grants apply to the NPC account, not Zalo group administrator roles. "
+                "Never claim a permission mutation without backend confirmation."
+            )
             if self.group_action is not None:
                 event_metadata["native_group_actions"] = True
             if "image_url" in event_metadata:

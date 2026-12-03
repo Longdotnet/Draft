@@ -84,6 +84,13 @@ test("owner grants and revokes through real Zalo mentions in the current group",
   const revoke = "NPC ơi, thu hồi quyền @Pin";
   assert.equal(selectNpcDotEvent({ ...group, content: revoke, mentions: [{uid:"123456",pos:revoke.indexOf("@Pin"),len:4}] }, pilot)?.text, "/npc revoke 123456");
   assert.equal(selectNpcDotEvent({ ...group, content: "NPC ơi, ai đang có quyền?" }, pilot)?.text, "/npc permissions");
+  const dotGrant = "/dot cấp quyền admin cho @Pin";
+  assert.equal(selectNpcDotEvent({...group,content:dotGrant,mentions:[{uid:"123456",pos:dotGrant.indexOf("@Pin"),len:4}]},pilot)?.text,"/npc grant 123456 admin");
+  const dotRevoke = "/dot gỡ quyền @Pin";
+  assert.equal(selectNpcDotEvent({...group,content:dotRevoke,mentions:[{uid:"123456",pos:dotRevoke.indexOf("@Pin"),len:4}]},pilot)?.text,"/npc revoke 123456");
+  assert.equal(selectNpcDotEvent({...group,content:"/dot danh sách quyền"},pilot)?.text,"/npc permissions");
+  assert.equal(selectNpcDotEvent({...group,content:"/dot hướng dẫn cấp quyền"},pilot)?.text,"/npc help");
+  assert.notEqual(selectNpcDotEvent({...group,content:dotGrant,mentions:[{uid:"123456",pos:dotGrant.indexOf("@Pin"),len:4}],senderId:"stranger"},pilot)?.adminCommand,true);
   const spoof = "NPC ơi, cấp quyền cho @Pin";
   assert.equal(selectNpcDotEvent({ ...group, content: spoof, mentions: [{uid:"0",pos:spoof.indexOf("@Pin"),len:4}] }, pilot)?.text, "/npc help");
 });

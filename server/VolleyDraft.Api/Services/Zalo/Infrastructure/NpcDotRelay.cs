@@ -18,6 +18,30 @@ public sealed class NpcDotRelay(
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     private bool PerformanceV2 => configuration.GetValue("NpcDot:PerformanceV2", true);
 
+    private async Task<IReadOnlyDictionary<string,string>?> ReadAdminMemberNamesAsync(NpcDotJob job, string command, CancellationToken ct)
+    {
+        if (job.Scope != "group" || !NpcDotRouting.IsOwner(configuration, job.AccountId, job.SenderId) ||
+            !(command.StartsWith("/npc grant ", StringComparison.Ordinal) ||
+              command.StartsWith("/npc revoke ", StringComparison.Ordinal) || command == "/npc permissions")) return null;
+        try
+        {
+            var encrypted = await db.ZaloConnections.AsNoTracking()
+                .Where(x => x.AccountZaloId == job.AccountId && x.Status == ZaloConnectionStatus.Connected)
+                .OrderByDescending(x => x.UpdatedAt).Select(x => x.EncryptedCredentials).FirstOrDefaultAsync(ct);
+            if (string.IsNullOrEmpty(encrypted)) return null;
+            using var credentials = JsonDocument.Parse(protector.Unprotect(encrypted));
+            var directory = await zalo.GetGroupMemberDirectoryAsync(credentials.RootElement, job.ThreadId, ct);
+            if (directory.GroupId != job.ThreadId) return null;
+            return directory.Members.GroupBy(x => x.ZaloUserId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First().DisplayName ?? "", StringComparer.Ordinal);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning("NPC member names unavailable: {Kind}", ex.GetType().Name);
+            return null;
+        }
+    }
+
     public async Task<bool> EnqueueAsync(NpcDotEvent incoming, CancellationToken ct)
     {
         if (!NpcDotRouting.ValidText(incoming.Text) || !NpcDotRouting.Enabled(configuration)) return false;
@@ -172,7 +196,8 @@ public sealed class NpcDotRelay(
                           ". Đã xác thực UID và nhóm nhận. Đây là kiểm tra backend; chưa gọi AI nhóm."
                         : stored.StartsWith("\0npc-admin:", StringComparison.Ordinal)
                             ? await accessService.ExecuteCommandAsync(job.AccountId, job.SenderId, job.Scope,
-                                job.ThreadId, job.Id, stored[11..], ct)
+                                job.ThreadId, job.Id, stored[11..], ct,
+                                await ReadAdminMemberNamesAsync(job, stored[11..], ct))
                             : "NPC đã nhận yêu cầu, nhưng Dot dành cho group chưa được kết nối. Mình không chuyển sang AI khác.";
                     job.ReplyCipher = protector.Protect(result);
                     job.TextCipher = null;

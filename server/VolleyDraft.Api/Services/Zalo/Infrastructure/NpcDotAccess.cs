@@ -6,6 +6,7 @@ namespace VolleyDraft.Api.Services;
 // Identity and grants live in Draft, never in the model's memory or user-supplied display name.
 public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configuration)
 {
+    public const string GroupHelp = "Super Admin có thể quản lý quyền NPC trực tiếp trong nhóm.\nCấp Member: /dot cấp quyền member cho @Tên\nCấp Admin: /dot cấp quyền admin cho @Tên\nGỡ quyền: /dot gỡ quyền @Tên\nXem quyền: /dot danh sách quyền\nHãy chọn tag thật từ danh sách Zalo, không nhập UID. Cấp lại Member để hạ quyền Admin. Quyền NPC hiện áp dụng theo tài khoản NPC, không thay đổi vai trò quản trị nhóm Zalo.";
     public sealed record Grant(string UserId, string Role, string Version);
     public sealed record RouteAccess(NpcDotRoute Route, string Fingerprint, string Role);
 
@@ -35,7 +36,8 @@ public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configu
     // Only the authenticated owner can mutate grants in private or in a group.
     // The command receipt and mutation commit atomically, so a replay cannot restore a revoked grant.
     public async Task<string> ExecuteCommandAsync(string accountId, string senderId, string scope,
-        string threadId, string commandId, string text, CancellationToken ct)
+        string threadId, string commandId, string text, CancellationToken ct,
+        IReadOnlyDictionary<string,string>? memberNames = null)
     {
         if ((scope != "private" && scope != "group") || (scope == "private" && threadId != senderId) ||
             !NpcDotRouting.IsOwner(configuration, accountId, senderId))
@@ -44,7 +46,7 @@ public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configu
         if (fields.Length == 2 && fields[1].Equals("self", StringComparison.OrdinalIgnoreCase))
             return "Bạn đã là Super Admin duy nhất của NPC. Không cần tự cấp quyền.";
         if (fields.Length == 2 && fields[1].Equals("help", StringComparison.OrdinalIgnoreCase))
-            return "Bạn hãy tag trực tiếp người cần cấp hoặc thu hồi quyền trong group nhé.";
+            return GroupHelp;
         if (fields.Length == 2 && fields[1].Equals("bot", StringComparison.OrdinalIgnoreCase))
             return "Bott là tài khoản NPC, không cần cấp quyền như một thành viên.";
         if (fields.Length == 2 && fields[1].Equals("permissions", StringComparison.OrdinalIgnoreCase))
@@ -53,8 +55,12 @@ public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configu
                 SELECT "UserId", "Role", "Version" FROM "NpcDotGrants" WHERE "AccountId"={accountId}
                 ORDER BY "UserId"
                 """).ToListAsync(ct);
-            return "Super Admin: " + senderId + "\n" + (grants.Count == 0 ? "Chưa cấp quyền cho ai." :
-                string.Join("\n", grants.Select(g => g.UserId + ": " + g.Role)));
+            if (memberNames is null)
+                return "Bạn là Super Admin. Chưa thể đọc tên thành viên. Hãy xem danh sách quyền trong nhóm Zalo.";
+            var visible = grants.Where(g => memberNames.ContainsKey(g.UserId)).ToList();
+            return "Super Admin: " + Name(senderId, memberNames) + "\n" +
+                (visible.Count == 0 ? "Không có quyền thành viên nào được ghi nhận trong danh bạ nhóm hiện có." :
+                string.Join("\n", visible.Select(g => Name(g.UserId, memberNames) + ": " + g.Role)));
         }
         var verb = fields.ElementAtOrDefault(1)?.ToLowerInvariant();
         var uids = (fields.ElementAtOrDefault(2) ?? "").Split(',').Distinct(StringComparer.Ordinal).ToArray();
@@ -63,8 +69,9 @@ public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configu
             uid[0] == '0' || !uid.All(char.IsAsciiDigit)) ||
             !((verb == "grant" && fields.Length is 3 or 4 && role is "member" or "admin") ||
               (verb == "revoke" && fields.Length == 3)))
-            return "Cú pháp: /npc grant <Zalo UID> [member|admin]; /npc revoke <Zalo UID>; /npc permissions. Không thể thay đổi Super Admin.";
-        var result = verb == "grant" ? $"Đã cấp quyền {role} cho UID {string.Join(", ", uids)}." : $"Đã thu hồi quyền UID {string.Join(", ", uids)}.";
+            return GroupHelp;
+        var names = string.Join(", ", uids.Select(uid => Name(uid, memberNames)));
+        var result = verb == "grant" ? $"Đã cấp quyền {role} cho {names}." : $"Đã thu hồi quyền của {names}.";
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         var claimed = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "NpcDotGrantCommands" ("Id","AccountId","ActorId","Result")
@@ -78,7 +85,7 @@ public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configu
                 WHERE "Id"={commandId} AND "AccountId"={accountId} AND "ActorId"={senderId}
                 """).SingleAsync(ct);
             await tx.CommitAsync(ct);
-            return previous;
+            return previous.Contains("UID", StringComparison.OrdinalIgnoreCase) ? "Yêu cầu này đã được xử lý trước đó." : previous;
         }
         foreach (var uid in uids)
         {
@@ -96,5 +103,13 @@ public sealed class NpcDotAccess(VolleyDraftDbContext db, IConfiguration configu
         }
         await tx.CommitAsync(ct);
         return result;
+    }
+
+    private static string Name(string uid, IReadOnlyDictionary<string,string>? names)
+    {
+        if (names is null || !names.TryGetValue(uid, out var value)) return "thành viên được chọn";
+        var clean = new string(value.Where(c => !char.IsControl(c)).Take(100).ToArray()).Trim();
+        return string.IsNullOrWhiteSpace(clean) || clean.All(char.IsDigit) || clean.Contains(uid, StringComparison.Ordinal)
+            ? "thành viên được chọn" : clean;
     }
 }
