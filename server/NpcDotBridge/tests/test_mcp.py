@@ -51,6 +51,14 @@ class Backend:
         self.calls.append(("mentions", request_id, names, text))
         return {"request_id": request_id, "status": "queued_for_zalo_delivery"}
 
+    async def execute_group_action(self, request_id, action, args):
+        self.calls.append(("action", request_id, action, args))
+        return {"status": "ok", "receiptId": "1234"}
+
+    async def reply_quoted(self, request_id, text):
+        self.calls.append(("quote", request_id, text))
+        return {"status": "queued_for_zalo_delivery"}
+
     async def send_to_app(self, text, *, channel="default", metadata=None, idempotency_key):
         self.calls.append(("send", text, channel, metadata, idempotency_key))
         payload = {"text": text, "channel": channel, "metadata": metadata or {}}
@@ -101,6 +109,33 @@ async def rpc_client(backend: Backend, *, auth=None, token=None):
                 )
 
             yield call
+
+
+@pytest.mark.asyncio
+async def test_group_action_catalog_and_chain():
+    from types import SimpleNamespace
+    backend = Backend()
+    backend.settings = SimpleNamespace(group_only=True)
+    backend.group_action = object()
+    request_id = "req_" + "a" * 32
+    async with rpc_client(backend) as call:
+        tools = (await call("tools/list")).json()["result"]["tools"]
+        names = {tool["name"] for tool in tools}
+        assert {"react_to_message","reply_quoted","list_polls","read_poll","vote_poll",
+                "create_reminder","list_reminders","send_file","send_video","send_voice",
+                "get_group_history","create_scheduled_task","list_scheduled_tasks",
+                "cancel_scheduled_task"} <= names
+        for name, args in [
+            ("react_to_message", {"reaction":"heart"}),
+            ("send_file", {"filename":"test.txt","text":"test"}),
+            ("reply_quoted", {"text":"Done"}),
+        ]:
+            r = (await call("tools/call", {"name":name,"arguments":{"request_id":request_id,**args}})).json()["result"]
+            assert not r.get("isError",False), r
+        assert backend.calls == [
+            ("action",request_id,"react",{"reaction":"heart"}),
+            ("action",request_id,"send_file",{"filename":"test.txt","text":"test"}),
+            ("quote",request_id,"Done")]
 
 
 @pytest.mark.asyncio

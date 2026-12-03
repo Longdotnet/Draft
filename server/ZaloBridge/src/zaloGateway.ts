@@ -19,6 +19,7 @@ import { consumesNpcCandidate, isNpcPrivateTarget, selectNpcDotEvent, type NpcDo
 import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
 import { createNpcPollWithApi, npcPollMemberIds, type NpcPollInput } from "./npcPoll.js";
 import { buildNpcMentions, type NpcRichReply } from "./npcRichReply.js";
+import { executeNpcActionWithApi, NpcOriginalCache, type NpcAction, type NpcActionApi, type NpcActionResult } from "./npcGroupActions.js";
 import type {
   BridgeBoardPage,
   BridgeGroup,
@@ -174,6 +175,8 @@ type MinimalZaloApi = AvatarProfileApi & {
     thumbUrl?: string;
   }>>;
 };
+
+const npcOriginalMessages = new NpcOriginalCache();
 
 type MinimalMessage = {
   type: number;
@@ -561,6 +564,7 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
     const reservation = npcDotInboundGate.reserve(accountId,
       JSON.stringify([dotEvent.scope, dotEvent.threadId, dotEvent.senderId, dotEvent.messageId]));
     if (!reservation) return;
+    if (dotEvent.scope === "group") npcOriginalMessages.remember(accountId,dotEvent.threadId,dotEvent.senderId,dotEvent.messageId,message.data);
     try {
       const url = new URL(listener.webhookUrl);
       url.pathname = url.pathname.replace(/\/events\/?$/, "/dot-events");
@@ -939,6 +943,31 @@ export async function sendNpcRichGroupMessage(request: NpcRichReply): Promise<Br
     if (activeListeners.get(accountId)!==listener || Date.now()>=deadlineUnixSeconds*1000) throw new Error("NPC rich reply expired or listener changed");
     return sendNpcRichGroupMessageWithApi(api,groupId,message,mentions,attachment,!!imageSource,!!mentionNames);
   },"message.send");
+}
+
+export async function executeNpcGroupAction(request:NpcAction):Promise<NpcActionResult>{
+  const {accountId,groupId,actorId,deadlineUnixSeconds}=request;
+  const listener=activeListeners.get(accountId);
+  if(mockMode||!listener?.api)return {status:"rejected",reason:"native_provider_unavailable"};
+  if(Date.now()>=deadlineUnixSeconds*1000)return {status:"rejected",reason:"deadline_expired"};
+  const api=listener.api;
+  const group=(await api.getGroupInfo([groupId])).gridInfoMap?.[groupId];
+  if(!group)return {status:"rejected",reason:"group_info_unavailable"};
+  const ids=npcPollMemberIds(group);
+  if(!ids.has(actorId)&&(Number(group.totalMember??0)>ids.size||Number(group.hasMoreMember??0)>0)){
+    try{for(const member of (await getMembersFromGroupLink(api,groupId)).members)ids.add(member.zaloUserId);}
+    catch{return {status:"rejected",reason:"membership_directory_unavailable"};}
+  }
+  if(!ids.has(actorId))return {status:"rejected",reason:"actor_membership_unverified"};
+  const original=npcOriginalMessages.get(accountId,groupId,actorId,request.messageId);
+  // The existing listener is a governed SDK proxy. Reads are individually paced;
+  // only mutations acquire the outer provider lock, never nested read locks.
+  return executeNpcActionWithApi(api as unknown as NpcActionApi,request,original,Number(BoardType.Poll),
+    fn=>zaloProviderTrafficGovernor.runWithAccount(accountId,async()=>{
+      if(activeListeners.get(accountId)!==listener||Date.now()>=deadlineUnixSeconds*1000)
+        throw new Error("NPC action expired or listener changed");
+      return fn();
+    },"npc.action."+request.action));
 }
 
 export async function sendNpcRichGroupMessageWithApi(api: Pick<MinimalZaloApi,"sendMessage">, groupId: string,

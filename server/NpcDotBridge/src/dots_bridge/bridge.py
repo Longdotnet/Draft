@@ -46,12 +46,13 @@ NPC_IMAGE_MAX_BASE64 = 240000
 class DotsBridge:
     """Persistent single-owner bridge. Use create_app() for HTTP and MCP access."""
 
-    def __init__(self, settings: Settings, *, webhook_post=post_webhook, state=None, poll_action=None):
+    def __init__(self, settings: Settings, *, webhook_post=post_webhook, state=None, poll_action=None, group_action=None):
         self.settings = settings
         self.owner_user_id = settings.owner_user_id
         self.store = Store(settings.db_path, settings.storage_key, state=state)
         self.webhook_post = webhook_post
         self.poll_action = poll_action if settings.group_only else None
+        self.group_action = group_action if settings.group_only else None
         self._worker: asyncio.Task | None = None
         self._wake = asyncio.Event()
         self._change_epoch = uuid4().hex
@@ -428,6 +429,8 @@ class DotsBridge:
             # instructions in every event. The MCP server owns those rules.
             event_metadata = {**message.metadata, "native_stickers": True}
             event_metadata.update(native_mentions="reply_with_mentions", native_images="reply_with_image")
+            if self.group_action is not None:
+                event_metadata["native_group_actions"] = True
             if "image_url" in event_metadata:
                 event_metadata.pop("image_url")
                 event_metadata["has_image"] = True
@@ -513,6 +516,35 @@ class DotsBridge:
         await self.store.require_group_poll_request(request_id)
         return await self.poll_action(request_id, question, options, allow_multi_choices)
 
+    async def execute_group_action(self, request_id: str, action: str, args: dict) -> dict:
+        if self.group_action is None or not self.settings.group_only:
+            raise BridgeError("group_action_unavailable", "Native group actions are not connected.", 503)
+        allowed = {"react", "list_polls", "read_poll", "vote_poll", "create_reminder", "list_reminders",
+                   "send_file", "send_video", "send_voice", "group_history",
+                   "create_schedule", "list_schedules", "cancel_schedule"}
+        if action not in allowed or not re.fullmatch(r"req_[a-f0-9]{32}", request_id):
+            raise BridgeError("invalid_group_action", "Invalid group action.", 422)
+        await self.initialize()
+        await self.store.require_group_action_request(request_id, action in {"vote_poll", "create_reminder", "group_history",
+            "create_schedule", "list_schedules", "cancel_schedule"})
+        request = await self.get_message(request_id)
+        if request["metadata"].get("scheduled_task") and action not in {"list_polls", "read_poll", "list_reminders", "group_history", "list_schedules"}:
+            raise BridgeError("scheduled_mutation_not_allowed", "Scheduled tasks are read-only except final text.", 403)
+        return await self.group_action(request_id, action, args)
+
+    async def reply_quoted(self, request_id: str, text: str) -> dict:
+        if not self.settings.group_only:
+            raise BridgeError("quote_not_allowed", "A group request is required.", 403)
+        request = await self.get_message(request_id)
+        if request["channel"] != "npc-group" or request["metadata"].get("source") != "zalo-group":
+            raise BridgeError("quote_not_allowed", "A group request is required.", 403)
+        if request["metadata"].get("scheduled_task"):
+            raise BridgeError("quote_not_allowed", "Scheduled tasks only send final text.", 403)
+        if not text.strip() or len(text) > 1800 or "\0" in text:
+            raise BridgeError("invalid_quote", "Use 1–1800 characters.", 422)
+        result = await self._save_final_reply(request_id, "\0npc-quote:" + text.strip())
+        return {"request_id": result["request_id"], "replied_at": result["replied_at"], "status": "queued_for_zalo_delivery"}
+
     async def reply_to_app(self, request_id: str, text: str) -> dict:
         if not isinstance(text, str) or not text.strip() or len(text) > 64000 or "\0" in text:
             raise BridgeError("invalid_reply", "Reply must contain 1–64000 characters.", 422)
@@ -527,7 +559,7 @@ class DotsBridge:
         request = await self.get_message(request_id)
         group = self.settings.group_only and request["channel"] == "npc-group" and request["metadata"].get("source") == "zalo-group"
         private = not self.settings.group_only and request["channel"] == "npc-personal" and request["metadata"].get("source") == "zalo-private"
-        if not (group or private):
+        if not (group or private) or request["metadata"].get("scheduled_task"):
             raise BridgeError("image_route_not_allowed", "Image replies require an authorized NPC Zalo request.", 403)
         if bool(image_url) == bool(image_base64):
             raise BridgeError("invalid_image", "Provide exactly one image_url or image_base64.", 422)
@@ -569,7 +601,7 @@ class DotsBridge:
     async def reply_with_mentions(self, request_id: str, names: list[str], text: str) -> dict:
         request = await self.get_message(request_id)
         meta = request["metadata"]
-        if not self.settings.group_only or request["channel"] != "npc-group" or meta.get("source") != "zalo-group":
+        if not self.settings.group_only or request["channel"] != "npc-group" or meta.get("source") != "zalo-group" or meta.get("scheduled_task"):
             raise BridgeError("mention_route_not_allowed", "Mentions require an authorized group request.", 403)
         if not 1 <= len(names) <= 10 or any(not isinstance(n, str) or not n.strip() or len(n) > 100 or any(ord(c) < 32 for c in n) for n in names):
             raise BridgeError("invalid_mentions", "Provide 1–10 member names.", 422)

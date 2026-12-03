@@ -138,6 +138,8 @@ def create_app(
                       "groupReady": active == 1, "activeGroupSubscriptions": active}
             if bridge.poll_action is not None:
                 result["nativePollTool"] = True
+            if getattr(bridge,"group_action",None) is not None:
+                result["nativeGroupActions"] = True
             return JSONResponse(result)
         return JSONResponse({"status": "ok"})
 

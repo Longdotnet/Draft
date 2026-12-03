@@ -1,0 +1,160 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using VolleyDraft.Api.Data;
+using VolleyDraft.Api.Models;
+
+namespace VolleyDraft.Api.Services;
+
+public sealed record NpcGroupActionRequest(string? RequestId, string? Action, JsonElement Args);
+public sealed record NpcGroupActionResult(string Status, string? ReceiptId = null, string? Reason = null, JsonElement? Data = null);
+
+// All destinations, authority and original message identity come from a live durable job.
+// Never forward a model-selected account/group/actor. Each mutation type has one
+// durable receipt per request; distinct types can be composed without replaying a mutation.
+public sealed class NpcGroupAction(
+    VolleyDraftDbContext db, IConfiguration config, NpcDotSchema schema, ZaloBridgeClient zalo,
+    ILogger<NpcGroupAction> logger,NpcDotSchedule? schedules=null)
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules"];
+    private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule"];
+    private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule"];
+    private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    public sealed record Receipt(string PayloadHash, string Status, string? ResultJson);
+
+    public async Task<NpcGroupActionResult> ExecuteAsync(NpcGroupActionRequest request, CancellationToken ct)
+    {
+        if (!NpcDotRouting.Enabled(config) || !NpcDotRouting.GroupOnly(config) ||
+            !config.GetValue("NpcDot:ActionsEnabled", true)) return new("unavailable");
+        var action = request.Action ?? "";
+        if (!Regex.IsMatch(request.RequestId ?? "", @"^req_[a-f0-9]{32}$") ||
+            !(ReadActions.Contains(action) || Mutations.Contains(action)) ||
+            request.Args.ValueKind != JsonValueKind.Object || request.Args.GetRawText().Length > 1_100_000)
+            return new("invalid");
+        await schema.EnsureAsync(db, ct);
+        var job = await db.NpcDotJobs.AsNoTracking().SingleOrDefaultAsync(x => x.RequestId == request.RequestId, ct);
+        var deadline = Math.Clamp(config.GetValue("NpcDot:GroupDeadlineSeconds", 180), 30, 1800);
+        if (job is null || job.Scope != "group" || job.Status != "waiting" ||
+            Math.Min(job.ExpiresAt, job.CreatedAt + deadline) <= Now) return new("inactive");
+        if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal)&&Mutations.Contains(action))return new("forbidden");
+        var incoming = new NpcDotEvent(job.Scope, job.AccountId, job.ThreadId, job.SenderId, job.MessageId, "");
+        async Task<NpcDotAccess.RouteAccess?> AuthorizedAsync()
+        {
+            var access = await new NpcDotAccess(db, config).ResolveAsync(incoming, ct);
+            if (access is null || access.Route.Channel != "npc-group" || access.Fingerprint != job.RouteFingerprint ||
+                AdminActions.Contains(action) && access.Role is not ("admin" or "super_admin") ||
+                !await db.ZaloConnections.AsNoTracking().AnyAsync(x => x.AccountZaloId == job.AccountId && x.Status == ZaloConnectionStatus.Connected, ct))
+                return null;
+            return access;
+        }
+        var access = await AuthorizedAsync();
+        if (access is null) return new("forbidden");
+
+        if (ReadActions.Contains(action))
+        {
+            try
+            {
+                if (action == "group_history")
+                {
+                    var history=await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
+                        action,request.Args,true,Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct);
+                    return history.Reason=="history_unavailable"?await ReadHistoryAsync(job,request.Args,ct):history;
+                }
+                if(action=="list_schedules")return schedules is null?new("unavailable"):await schedules.ExecuteAsync(job,action,request.Args,access.Role=="super_admin",ct);
+                return await zalo.ExecuteNpcGroupActionAsync(job.AccountId, job.ThreadId, job.SenderId, job.MessageId,
+                    action, request.Args, access.Role is "admin" or "super_admin", Math.Min(job.ExpiresAt, job.CreatedAt + deadline), ct);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { return new("unavailable", Reason:"provider_read_unavailable"); }
+        }
+
+        // Stable semantic hash, independent of the order of JSON object keys.
+        var canonical = CanonicalJson(request.Args);
+        var hash = NpcDotRouting.Hash(action, canonical);
+        async Task<Receipt?> FindAsync() => await db.Database.SqlQuery<Receipt>($"""
+            SELECT "PayloadHash","Status","ResultJson" FROM "NpcDotActionReceipts"
+            WHERE "JobId"={job.Id} AND "Action"={action}
+            """).SingleOrDefaultAsync(ct);
+        NpcGroupActionResult Existing(Receipt? prior)
+        {
+            if (prior is null) return new("inactive");
+            if (prior.PayloadHash != hash) return new("conflict");
+            if (prior.Status == "executing" || prior.ResultJson is null) return new("uncertain");
+            return JsonSerializer.Deserialize<NpcGroupActionResult>(prior.ResultJson, JsonOptions) ?? new("uncertain");
+        }
+        var existing = await FindAsync();
+        if (existing is not null) return Existing(existing);
+        var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "NpcDotActionReceipts" ("JobId","Action","PayloadHash","Status","ResultJson")
+            SELECT {job.Id},{action},{hash},'executing',NULL
+            WHERE EXISTS (SELECT 1 FROM "NpcDotJobs" WHERE "Id"={job.Id} AND "Status"='waiting'
+                AND "RouteFingerprint"={job.RouteFingerprint} AND "ExpiresAt">{Now} AND "CreatedAt">{Now-deadline})
+            ON CONFLICT ("JobId","Action") DO NOTHING;
+            """,ct);
+        if(inserted != 1) return Existing(await FindAsync());
+        var result = new NpcGroupActionResult("uncertain");
+        try
+        {
+            var latest = await AuthorizedAsync();
+            if (latest is null || Math.Min(job.ExpiresAt,job.CreatedAt+deadline)<=Now ||
+                !await db.NpcDotJobs.AsNoTracking().AnyAsync(x=>x.Id==job.Id&&x.Status=="waiting",ct))
+                result = new("rejected",Reason:"request_no_longer_authorized");
+            else
+            {
+                var scheduleAction=action is "create_schedule" or "cancel_schedule";
+                result=scheduleAction?(schedules is null?new("unavailable"):await schedules.ExecuteAsync(job,action,request.Args,latest.Role=="super_admin",ct)):
+                    await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
+                    action,request.Args,latest.Role is "admin" or "super_admin",Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct);
+                if (result.Status == "ok" && !Regex.IsMatch(result.ReceiptId ?? "", scheduleAction?@"^[a-f0-9]{64}$":@"^[1-9]\d{0,159}$"))
+                    result = new("uncertain",Reason:"provider_receipt_missing");
+                else if(result.Status is not ("ok" or "rejected" or "uncertain" or "invalid" or "unavailable")) result=new("uncertain");
+            }
+        }
+        catch (Exception) { logger.LogWarning("NPC action outcome unknown job={JobId} action={Action}",job.Id,action); }
+        // An ambiguous provider outcome must survive process restart, not become a retry.
+        try
+        {
+            using var persist = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var json = JsonSerializer.Serialize(result,JsonOptions);
+            if (json.Length>16384) { result=new("uncertain");json=JsonSerializer.Serialize(result,JsonOptions); }
+            if(await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE "NpcDotActionReceipts" SET "Status"={result.Status}, "ResultJson"={json}
+                WHERE "JobId"={job.Id} AND "Action"={action} AND "Status"='executing';
+                """,persist.Token)!=1) return new("uncertain");
+        }
+        catch(Exception){return new("uncertain");}
+        logger.LogInformation("NPC native action job={JobId} action={Action} status={Status}",job.Id,action,result.Status);
+        return result;
+    }
+
+    // Only text observed in the original group and connected account. This is
+    // deliberately a bounded local-history view, not a claim of complete Zalo history.
+    private async Task<NpcGroupActionResult> ReadHistoryAsync(NpcDotJob job,JsonElement args,CancellationToken ct)
+    {
+        if(args.EnumerateObject().Any(p=>p.Name is not ("hours" or "limit")) ||
+            !args.TryGetProperty("hours",out var h)||!h.TryGetInt32(out var hours)||hours is <1 or >24||
+            !args.TryGetProperty("limit",out var l)||!l.TryGetInt32(out var limit)||limit is <1 or >50)
+            return new("invalid");
+        var connectionIds=await db.ZaloConnections.AsNoTracking().Where(x=>x.AccountZaloId==job.AccountId &&
+            x.Status==ZaloConnectionStatus.Connected).Select(x=>x.Id).ToListAsync(ct);
+        var since=DateTimeOffset.UtcNow.AddHours(-hours);
+        var rows=await db.ZaloGroupMessages.AsNoTracking()
+            .Where(x=>connectionIds.Contains(x.ZaloConnectionId)&&x.GroupId==job.ThreadId&&x.SentAt>=since&&
+                !x.IsFromBot&&(x.MessageType=="chat"||x.MessageType=="chat.text"))
+            .OrderByDescending(x=>x.SentAt).ThenByDescending(x=>x.Id).Take(limit)
+            .Select(x=>new{x.SenderName,x.Content,x.SentAt}).ToListAsync(ct);
+        var result=new {source="observed_group_text_only",complete=false,
+            messages=rows.AsEnumerable().Reverse().Select(x=>new {
+                sender=Clip(x.SenderName,100),text=Clip(Regex.Replace(x.Content??"",@"https?://\S+","[link]"),1200),
+                sent_at=x.SentAt}).ToArray()};
+        return new("ok",Data:JsonSerializer.SerializeToElement(result,JsonOptions));
+    }
+    private static string Clip(string? text,int max)=>string.IsNullOrEmpty(text)?"":text.Length<=max?text:text[..max];
+    private static string CanonicalJson(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Object => "{"+string.Join(",",value.EnumerateObject().OrderBy(p=>p.Name,StringComparer.Ordinal)
+            .Select(p=>JsonSerializer.Serialize(p.Name)+":"+CanonicalJson(p.Value)))+"}",
+        JsonValueKind.Array => "["+string.Join(",",value.EnumerateArray().Select(CanonicalJson))+"]",
+        _ => value.GetRawText()
+    };
+}

@@ -376,6 +376,21 @@ class Store:
                         "text": previous["text"][:3000],
                         "reply": group_context_reply(previous["reply"]),
                     }
+                    earlier = []
+                    seen = {previous_id}
+                    cursor = prior_meta.get("previous_request_id")
+                    while isinstance(cursor, str) and cursor not in seen and len(earlier) < 2:
+                        seen.add(cursor)
+                        row = db.execute("SELECT * FROM messages WHERE request_id=? AND subscription_id=? AND channel=?",
+                            (cursor, values["subscription_id"], values["channel"])).fetchone()
+                        old_meta = json.loads(row["metadata"]) if row else {}
+                        if (not row or not row["reply"] or not row["replied_at"] or row["replied_at"] < time.time() - 900 or
+                                old_meta.get("actor_scope") != metadata.get("actor_scope") or old_meta.get("group_scope") != scope):
+                            break
+                        earlier.append({"request_id": cursor, "text": row["text"][:1500], "reply": group_context_reply(row["reply"])[:1500]})
+                        cursor = old_meta.get("previous_request_id")
+                    if earlier:
+                        event["data"]["metadata"]["earlier_turns"] = list(reversed(earlier))
                     values["event"] = json.dumps(event, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                     if len(values["event"].encode()) > 262144:
                         raise BridgeError("message_too_large", "Serialized event exceeds 256 KiB.", 413)
@@ -418,8 +433,22 @@ class Store:
             metadata = json.loads(row["metadata"])
             if (row["channel"] != "npc-group" or metadata.get("source") != "zalo-group"
                     or metadata.get("actor_role") not in ("super_admin", "admin")
+                    or metadata.get("scheduled_task")
                     or row["reply"] is not None):
                 raise BridgeError("poll_not_allowed", "An active group admin request is required.", 403)
+        await self.run(check)
+
+    async def require_group_action_request(self, request_id: str, admin_only: bool) -> None:
+        def check(db):
+            row = db.execute("SELECT * FROM messages WHERE request_id=?", (request_id,)).fetchone()
+            if not row:
+                raise BridgeError("message_not_found", "No matching message.", 404)
+            self._require_active_request(db, row)
+            meta = json.loads(row["metadata"])
+            roles = ("super_admin", "admin") if admin_only else ("super_admin", "admin", "member")
+            if (row["channel"] != "npc-group" or meta.get("source") != "zalo-group" or
+                    meta.get("actor_role") not in roles or row["reply"] is not None):
+                raise BridgeError("group_action_not_allowed", "An active authorized group request is required.", 403)
         await self.run(check)
 
     async def save_reply(self, request_id: str, text: str) -> dict:
@@ -835,6 +864,8 @@ class Store:
 def group_context_reply(reply: str) -> str:
     # Rich reply payloads are transport instructions, not new authority or
     # evidence of a delivered action. Do not repeat raw image bytes/URLs.
+    if reply.startswith("\0npc-quote:"):
+        return reply[11:][:3000]
     if reply.startswith("\0npc-mentions:"):
         try:
             payload = json.loads(reply[14:])

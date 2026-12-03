@@ -46,17 +46,25 @@ public sealed class NpcDotRelay(
                 SELECT "RequestId" AS "Value" FROM "NpcDotConversationLeases"
                 WHERE "ScopeKey"={key} AND "RouteFingerprint"={access.Fingerprint} AND "ExpiresAt">{Now}
                 """).SingleOrDefaultAsync(ct);
-            if (previousRequestId is null) return false;
+            // A second addressed follow-up may arrive before the first reply.
+            // Accept only if this same actor already has an active remote turn;
+            // its actual context is resolved at submit time after ordered delivery.
+            if (previousRequestId is null && !await db.NpcDotJobs.AsNoTracking().AnyAsync(x=>
+                x.Scope=="group" && x.AccountId==incoming.AccountId && x.ThreadId==incoming.ThreadId &&
+                x.SenderId==incoming.SenderId && x.RouteFingerprint==access.Fingerprint &&
+                (x.Status=="queued"||x.Status=="waiting"||x.Status=="ready"||x.Status=="sending") && x.ExpiresAt>Now,ct)) return false;
         }
         var id = NpcDotRouting.Hash(incoming.Scope, incoming.AccountId, incoming.ThreadId, incoming.SenderId, incoming.MessageId);
         var textHash = incoming.AdminCommand ? NpcDotRouting.Hash("admin", incoming.Text) :
             incoming.ImageUrl is null ? NpcDotRouting.Hash(incoming.Text) : NpcDotRouting.Hash(incoming.Text, incoming.ImageUrl);
         // Keep old text jobs readable; new photo jobs store their URL inside the encrypted payload.
         var cipher = protector.Protect(incoming.AdminCommand ? "\0npc-admin:" + incoming.Text :
-            previousRequestId is not null ? "\0npc-follow:" + JsonSerializer.Serialize(new FollowInput(incoming.Text, previousRequestId)) :
+            incoming.Continuation ? "\0npc-follow:" + JsonSerializer.Serialize(new FollowInput(incoming.Text, previousRequestId ?? "")) :
             incoming.ImageUrl is null ? incoming.Text :
             "\0npc-photo:" + JsonSerializer.Serialize(new PhotoInput(incoming.Text, incoming.ImageUrl)));
         var now = Now;
+        var ordered = incoming.Scope=="group" && access.Route.Channel=="npc-group" && NpcDotRouting.GroupOnly(configuration);
+        await using var orderTx = ordered ? await db.Database.BeginTransactionAsync(ct) : null;
         var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "NpcDotJobs" ("Id","Scope","AccountId","ThreadId","SenderId","MessageId",
                 "RouteFingerprint","TextFingerprint","TextCipher","Status","CreatedAt","ExpiresAt",
@@ -66,8 +74,11 @@ public sealed class NpcDotRelay(
                 {now},0,0,0)
             ON CONFLICT ("Id") DO NOTHING;
             """, ct);
+        if(ordered && inserted==1)
+            await NpcDotSchema.RecordActorOrderAsync(db,id,incoming.AccountId,incoming.ThreadId,incoming.SenderId,ct);
         var accepted = await db.NpcDotJobs.AsNoTracking().AnyAsync(x =>
             x.Id == id && x.TextFingerprint == textHash && x.RouteFingerprint == access.Fingerprint, ct);
+        if(orderTx is not null) await orderTx.CommitAsync(ct);
         if (accepted && inserted == 1)
         {
             Trace(id, null, "enqueued");
@@ -110,7 +121,20 @@ public sealed class NpcDotRelay(
                 x.CreatedAt < now - 7 * 86400).ExecuteDeleteAsync(ct);
         }
 
-        var due = db.NpcDotJobs.AsNoTracking()
+        // Serialize only turns from the same actor in the same group, never
+        // the whole group. New jobs have a durable actor-local ordinal.
+        var orderedJobs=NpcDotRouting.GroupOnly(configuration)
+            ? db.NpcDotJobs.FromSqlRaw("""
+                SELECT j.* FROM "NpcDotJobs" j
+                LEFT JOIN "NpcDotJobOrder" o ON o."JobId"=j."Id"
+                WHERE o."JobId" IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM "NpcDotJobOrder" prior
+                    JOIN "NpcDotJobs" p ON p."Id"=prior."JobId"
+                    WHERE prior."ScopeKey"=o."ScopeKey" AND prior."Ordinal"<o."Ordinal"
+                    AND p."Status" IN ('queued','waiting','ready','sending'))
+                """)
+            : db.NpcDotJobs.AsQueryable();
+        var due = orderedJobs.AsNoTracking()
             .Where(x => (x.Status == "queued" || x.Status == "waiting" || x.Status == "ready") &&
                 x.NextAt <= now && x.LeaseUntil <= now && x.ExpiresAt > now);
         if (remoteOnly)
@@ -180,13 +204,31 @@ public sealed class NpcDotRelay(
                     ? JsonSerializer.Deserialize<PhotoInput>(stored[11..]) : null;
                 var follow = job.Scope == "group" && stored.StartsWith("\0npc-follow:", StringComparison.Ordinal)
                     ? JsonSerializer.Deserialize<FollowInput>(stored[12..]) : null;
-                var metadata = new Dictionary<string, string> { ["source"] = job.Scope == "group" ? "zalo-group" : "zalo-private" };
+                var metadata = new Dictionary<string, object> { ["source"] = job.Scope == "group" ? "zalo-group" : "zalo-private" };
                 if (job.Scope == "group")
                 {
                     metadata["group_scope"] = NpcDotRouting.Hash(job.AccountId, job.ThreadId);
                     metadata["actor_role"] = access!.Role;
                     metadata["actor_scope"] = NpcDotRouting.Hash(job.AccountId, job.ThreadId, job.SenderId);
-                    if (follow is not null) metadata["previous_request_id"] = follow.PreviousRequestId;
+                    if(NpcDotRouting.GroupOnly(configuration) && configuration.GetValue("NpcDot:ConversationEnabled",true) &&
+                        !job.MessageId.StartsWith("schedule:",StringComparison.Ordinal))
+                    {
+                        var actorKey=NpcDotRouting.Hash(job.AccountId,job.ThreadId,job.SenderId);
+                        var prior=await db.Database.SqlQuery<string>($"""
+                            SELECT "RequestId" AS "Value" FROM "NpcDotConversationLeases"
+                            WHERE "ScopeKey"={actorKey} AND "RouteFingerprint"={job.RouteFingerprint} AND "ExpiresAt">{Now}
+                            """).SingleOrDefaultAsync(ct);
+                        await db.Database.ExecuteSqlInterpolatedAsync($"""
+                            UPDATE "NpcDotJobOrder" SET "PreviousRequestId"={prior},"ContextResolved"=1
+                            WHERE "JobId"={job.Id} AND "ContextResolved"=0
+                            """,ct);
+                        var pinned=await db.Database.SqlQuery<string>($"""
+                            SELECT COALESCE("PreviousRequestId",'') AS "Value" FROM "NpcDotJobOrder" WHERE "JobId"={job.Id}
+                            """).SingleOrDefaultAsync(ct);
+                        prior=pinned??prior;
+                        if(!string.IsNullOrEmpty(prior))metadata["previous_request_id"]=prior;
+                    }
+                    if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal))metadata["scheduled_task"]=true;
                 }
                 if (photo is not null) metadata["image_url"] = photo.ImageUrl;
                 using var request = Request(route, HttpMethod.Post, "api/messages");
@@ -290,7 +332,9 @@ public sealed class NpcDotRelay(
             else
             {
                 var reply = protector.Unprotect(job.ReplyCipher!);
-                var parts = SplitNpcReply(reply, job.Scope == "private", job.Scope == "group" && NpcDotRouting.GroupOnly(configuration));
+                var scheduled=job.MessageId.StartsWith("schedule:",StringComparison.Ordinal);
+                if(scheduled && reply.StartsWith("\0",StringComparison.Ordinal))reply="Tác vụ định kỳ chỉ được gửi kết quả văn bản.";
+                var parts = SplitNpcReply(reply, job.Scope == "private", job.Scope == "group" && NpcDotRouting.GroupOnly(configuration) && !scheduled);
                 if (job.ReplyPart >= parts.Count) Finish(job, "done", job.LastError);
                 else
                 {
@@ -312,6 +356,22 @@ public sealed class NpcDotRelay(
                         using var credentials = JsonDocument.Parse(protector.Unprotect(encrypted));
                         sent = await zalo.SendNpcStickerAsync(job.Scope, job.AccountId, job.ThreadId,
                             part.StickerReaction, credentials.RootElement, idempotency, ct);
+                    }
+                    else if (job.Scope == "group" && NpcDotRouting.GroupOnly(configuration) && part.QuoteOriginal)
+                    {
+                        var result=await zalo.SendNpcQuoteAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
+                            part.Text,job.CreatedAt+GroupDeadlineSeconds,ct);
+                        if(result.Status=="rejected")
+                        {
+                            job.LastError="quote_unavailable";
+                            sent=await zalo.SendNpcGroupMessageAsync(job.AccountId,job.ThreadId,
+                                "Không thể trả lời trích dẫn tin nhắn gốc. "+part.Text,idempotency,job.MessageId);
+                        }
+                        else
+                        {
+                            sent=new BridgeSendMessageResponse(result.Status=="ok",false,result.ReceiptId);
+                            if(sent.Sent)Trace(job.Id,job.RequestId,"zalo_quote_delivered");
+                        }
                     }
                     else if (job.Scope == "group" && NpcDotRouting.GroupOnly(configuration) && (part.ImageSource is not null || part.MentionNames is not null))
                     {
@@ -353,6 +413,30 @@ public sealed class NpcDotRelay(
             job.Status is "queued" or "waiting")
             job.NextAt = Math.Min(job.NextAt, job.CreatedAt + GroupDeadlineSeconds);
 
+        // Record the confirmed previous turn before exposing terminal status to
+        // another worker. This prevents a queued same-actor turn racing ahead
+        // of its context. A failed context write never replays the provider send.
+        if(job.Status=="done" && job.Scope=="group" && job.RequestId is not null && job.LastError is null &&
+            job.ReplyPart>0 && NpcDotRouting.GroupOnly(configuration) &&
+            configuration.GetValue("NpcDot:ConversationEnabled",true) &&
+            !job.MessageId.StartsWith("schedule:",StringComparison.Ordinal))
+        {
+            try
+            {
+                var scopeKey=NpcDotRouting.Hash(job.AccountId,job.ThreadId,job.SenderId);
+                var expiry=Now+Math.Clamp(configuration.GetValue("NpcDot:ConversationSeconds",180),30,600);
+                var stamp=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO "NpcDotConversationLeases" ("ScopeKey","RouteFingerprint","RequestId","CreatedAt","ExpiresAt")
+                    SELECT {scopeKey},{job.RouteFingerprint},{job.RequestId},{stamp},{expiry}
+                    WHERE EXISTS(SELECT 1 FROM "NpcDotJobs" WHERE "Id"={job.Id} AND "LeaseToken"={token})
+                    ON CONFLICT ("ScopeKey") DO UPDATE SET "RouteFingerprint"=excluded."RouteFingerprint",
+                        "RequestId"=excluded."RequestId","CreatedAt"=excluded."CreatedAt","ExpiresAt"=excluded."ExpiresAt"
+                    WHERE "NpcDotConversationLeases"."CreatedAt"<=excluded."CreatedAt";
+                    """,ct);
+            }
+            catch(Exception) when(!ct.IsCancellationRequested){logger.LogWarning("NPC conversation lease could not be recorded");}
+        }
         var saved = await db.NpcDotJobs.Where(x => x.Id == job.Id && x.LeaseToken == token)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, job.Status)
                 .SetProperty(x => x.TextCipher, job.TextCipher).SetProperty(x => x.ReplyCipher, job.ReplyCipher)
@@ -363,30 +447,6 @@ public sealed class NpcDotRelay(
         if (saved == 1 && job.Status == "done")
         {
             Trace(job.Id, job.RequestId, "done");
-            if (job.Scope == "group" && job.RequestId is not null && job.LastError is null &&
-                job.ReplyPart > 0 && NpcDotRouting.GroupOnly(configuration) &&
-                configuration.GetValue("NpcDot:ConversationEnabled", true))
-            {
-                // The provider has confirmed delivery. Context is only a request
-                // reference, never personal history or new authorization.
-                try
-                {
-                    var scopeKey = NpcDotRouting.Hash(job.AccountId, job.ThreadId, job.SenderId);
-                    var expiry = Now + Math.Clamp(configuration.GetValue("NpcDot:ConversationSeconds", 180), 30, 600);
-                    await db.Database.ExecuteSqlInterpolatedAsync($"""
-                        INSERT INTO "NpcDotConversationLeases" ("ScopeKey","RouteFingerprint","RequestId","CreatedAt","ExpiresAt")
-                        VALUES ({scopeKey},{job.RouteFingerprint},{job.RequestId},{job.CreatedAt},{expiry})
-                        ON CONFLICT ("ScopeKey") DO UPDATE SET "RouteFingerprint"=excluded."RouteFingerprint",
-                            "RequestId"=excluded."RequestId", "CreatedAt"=excluded."CreatedAt", "ExpiresAt"=excluded."ExpiresAt"
-                        WHERE "NpcDotConversationLeases"."CreatedAt" < excluded."CreatedAt";
-                        """, ct);
-                }
-                catch (Exception) when (!ct.IsCancellationRequested)
-                {
-                    // A failed lease update must not replay an already delivered reply.
-                    logger.LogWarning("NPC conversation lease could not be recorded");
-                }
-            }
         }
         if (saved == 1 && remoteOnly && job.Status == "ready") wake.Signal();
         return true;
@@ -528,7 +588,7 @@ public sealed class NpcDotRelay(
         job.TextCipher = job.ReplyCipher = null;
     }
 
-    internal sealed record NpcReplyPart(string Text, string? ImageSource = null, string? StickerReaction = null, string[]? MentionNames = null);
+    internal sealed record NpcReplyPart(string Text, string? ImageSource = null, string? StickerReaction = null, string[]? MentionNames = null, bool QuoteOriginal = false);
     private sealed record PhotoInput(string Text, string ImageUrl);
     private sealed record FollowInput(string Text, string PreviousRequestId);
 
@@ -536,7 +596,8 @@ public sealed class NpcDotRelay(
         string scope, string jobId, IConfiguration configuration, DateTimeOffset now)
     {
         // Model choice (including explicitly opting out) wins over inference.
-        if (reply.Contains("[sticker:", StringComparison.Ordinal) || reply.StartsWith("\0npc-mentions:", StringComparison.Ordinal)) return reply;
+        if (reply.Contains("[sticker:", StringComparison.Ordinal) || reply.StartsWith("\0npc-mentions:", StringComparison.Ordinal) ||
+            reply.StartsWith("\0npc-quote:",StringComparison.Ordinal)) return reply;
         return ZaloStickerPolicy.TryPlanNpc(accountId, threadId, scope, reply, jobId, configuration, now, out var reaction)
             ? reply + "\n[sticker:" + ZaloStickerPolicy.ToWireValue(reaction) + "]"
             : reply;
@@ -544,6 +605,13 @@ public sealed class NpcDotRelay(
 
     internal static IReadOnlyList<NpcReplyPart> SplitNpcReply(string text, bool privateChat, bool groupRich = false)
     {
+        if(groupRich&&text.StartsWith("\0npc-quote:",StringComparison.Ordinal))
+        {
+            var quoted=text[11..];
+            return quoted.Length is >0 and <=1800&&!quoted.Contains('\0')
+                ? [new NpcReplyPart(quoted,QuoteOriginal:true)]
+                : [new NpcReplyPart("Không thể trả lời trích dẫn: nội dung không hợp lệ.")];
+        }
         if (groupRich && text.StartsWith("\0npc-mentions:", StringComparison.Ordinal))
         {
             try
@@ -695,13 +763,48 @@ public sealed class NpcDotSchema
                     "JobId" TEXT PRIMARY KEY NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
                     "PayloadHash" TEXT NOT NULL, "Status" TEXT NOT NULL, "PollId" TEXT NULL
                 );
+                CREATE TABLE IF NOT EXISTS "NpcDotActionReceipts" (
+                    "JobId" TEXT NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
+                    "Action" TEXT NOT NULL, "PayloadHash" TEXT NOT NULL, "Status" TEXT NOT NULL,
+                    "ResultJson" TEXT NULL, PRIMARY KEY ("JobId","Action")
+                );
                 CREATE TABLE IF NOT EXISTS "NpcDotConversationLeases" (
                     "ScopeKey" TEXT PRIMARY KEY NOT NULL, "RouteFingerprint" TEXT NOT NULL,
                     "RequestId" TEXT NOT NULL, "CreatedAt" BIGINT NOT NULL, "ExpiresAt" BIGINT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS "NpcDotActorSequence" (
+                    "ScopeKey" TEXT PRIMARY KEY NOT NULL, "Ordinal" BIGINT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS "NpcDotJobOrder" (
+                    "JobId" TEXT PRIMARY KEY NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
+                    "ScopeKey" TEXT NOT NULL, "Ordinal" BIGINT NOT NULL,
+                    "PreviousRequestId" TEXT NULL, "ContextResolved" INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS "IX_NpcDotJobOrder_ScopeOrdinal"
+                    ON "NpcDotJobOrder" ("ScopeKey","Ordinal");
+                CREATE TABLE IF NOT EXISTS "NpcDotScheduledTasks" (
+                    "Id" TEXT PRIMARY KEY NOT NULL, "AccountId" TEXT NOT NULL, "GroupId" TEXT NOT NULL,
+                    "ActorId" TEXT NOT NULL, "RouteFingerprint" TEXT NOT NULL, "TaskCipher" TEXT NOT NULL,
+                    "NextAt" BIGINT NOT NULL, "RepeatSeconds" BIGINT NOT NULL, "EndAt" BIGINT NOT NULL, "Status" TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS "IX_NpcDotScheduledTasks_StatusNext" ON "NpcDotScheduledTasks" ("Status","NextAt");
                 """, ct);
             initialized = true;
         }
         finally { gate.Release(); }
+    }
+    internal static async Task RecordActorOrderAsync(VolleyDraftDbContext db,string jobId,string account,string group,string actor,CancellationToken ct)
+    {
+        var key=NpcDotRouting.Hash(account,group,actor);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "NpcDotActorSequence" ("ScopeKey","Ordinal") VALUES ({key},1)
+            ON CONFLICT ("ScopeKey") DO UPDATE SET "Ordinal"="NpcDotActorSequence"."Ordinal"+1;
+            """,ct);
+        var ordinal=await db.Database.SqlQuery<long>($"""
+            SELECT "Ordinal" AS "Value" FROM "NpcDotActorSequence" WHERE "ScopeKey"={key}
+            """).SingleAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "NpcDotJobOrder" ("JobId","ScopeKey","Ordinal") VALUES ({jobId},{key},{ordinal});
+            """,ct);
     }
 }

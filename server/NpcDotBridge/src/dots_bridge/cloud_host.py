@@ -12,6 +12,7 @@ from .app import create_app
 from .bridge import DotsBridge
 from .config import Settings
 from .poll_action import local_poll_action
+from .group_action import local_group_action
 from .postgres_state import PostgresState
 
 
@@ -51,7 +52,9 @@ def main():
         action_key = os.environ.get("NPC_DOT_ACTION_KEY")
         action = (local_poll_action(int(os.environ.get("PORT", "8080")), action_key)
                   if namespace == "npc-group-inplace-v1" and action_key else None)
-        bridge = DotsBridge(settings, state=state, poll_action=action)
+        group_action = (local_group_action(int(os.environ.get("PORT", "8080")), action_key)
+                        if namespace == "npc-group-inplace-v1" and action_key else None)
+        bridge = DotsBridge(settings, state=state, poll_action=action, group_action=group_action)
         app = create_app(settings, state=state, bridge=bridge)
         logging.getLogger("dots_bridge.bridge").setLevel(logging.INFO)
         logging.getLogger("dots_bridge.bridge").addHandler(logging.StreamHandler())

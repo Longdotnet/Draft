@@ -1,0 +1,53 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {executeNpcActionWithApi, NpcOriginalCache, validateFileInput, type NpcAction, type NpcActionApi} from "../src/npcGroupActions.js";
+const request:NpcAction={accountId:"100",groupId:"200",actorId:"300",messageId:"400",action:"react",args:{reaction:"heart"},allowAdmin:true,deadlineUnixSeconds:Math.floor(Date.now()/1000)+180};
+const raw={msgId:"400",cliMsgId:"401",uidFrom:"300",msgType:"webchat",ts:String(Date.now()),content:"test",ttl:0};
+const cache=new NpcOriginalCache();cache.remember("100","200","300","400",raw);
+const original=cache.get("100","200","300","400");
+const run=<T>(f:()=>Promise<T>)=>f();
+const poll={poll_id:123,question:"Test",allow_multi_choices:false,closed:false,options:[{option_id:1,content:"A",votes:2,voters:["private"],voted:true},{option_id:2,content:"B",votes:1}]};
+test("native reaction and quote bound to exact original message",async()=>{
+  assert.equal(cache.get("100","200","301","400"),undefined);
+  const api={addReaction:async(icon,dest)=>{assert.equal(icon,"/-heart");assert.deepEqual(dest,{data:{msgId:"400",cliMsgId:"401"},threadId:"200",type:1});return {msgIds:[99]};},sendMessage:async(msg,group,type)=>{assert.equal(group,"200");assert.equal(type,1);assert.equal(msg.quote?.msgId,"400");return {message:{msgId:"88"}};}} satisfies Partial<NpcActionApi>;
+  assert.equal((await executeNpcActionWithApi(api as unknown as NpcActionApi,request,original,3,run)).receiptId,"99");
+  assert.equal((await executeNpcActionWithApi(api as unknown as NpcActionApi,request,undefined,3,run)).status,"rejected");
+  assert.equal((await executeNpcActionWithApi(api as unknown as NpcActionApi,{...request,action:"quote_reply",args:{text:"OK"}},original,3,run)).receiptId,"88");
+});
+test("poll list/read/vote verifies group and admin and omits voter identity",async()=>{
+  let voted=0;
+  const api={getListBoard:async(_,group)=>{assert.equal(group,"200");return {items:[{boardType:3,data:poll}]};},getPollDetail:async(id)=>{assert.equal(id,123);return poll;},votePoll:async(id,opts)=>{assert.equal(id,123);assert.deepEqual(opts,[1]);voted++;return {options:poll.options};}} satisfies Partial<NpcActionApi>;
+  const exec=(action:NpcAction["action"],args:Record<string,unknown>,allowAdmin=true)=>executeNpcActionWithApi(api as unknown as NpcActionApi,{...request,action,args,allowAdmin},original,3,run);
+  const list=await exec("list_polls",{});assert.equal(list.status,"ok");assert.ok(!JSON.stringify(list).includes("private"));
+  assert.equal((await exec("read_poll",{poll_id:"123"})).status,"ok");
+  assert.equal((await exec("vote_poll",{poll_id:"124",option_ids:["1"]})).status,"rejected");
+  assert.equal((await exec("vote_poll",{poll_id:"123",option_ids:["1"]},false)).status,"rejected");
+  assert.equal((await exec("vote_poll",{poll_id:"123",option_ids:["1"]})).receiptId,"123");assert.equal(voted,1);
+});
+test("native reminder and file validates payload and requires receipt",async()=>{
+  const api={createReminder:async(opts,group,type)=>{assert.equal(group,"200");assert.equal(type,1);assert.equal(opts.repeat,2);return {id:"77"};},sendMessage:async(msg)=>{assert.equal(msg.attachments?.[0]?.data.toString(),"hello");return {attachment:[{msgId:"66"}]};}} satisfies Partial<NpcActionApi>;
+  const exec=(action:NpcAction["action"],args:Record<string,unknown>)=>executeNpcActionWithApi(api as unknown as NpcActionApi,{...request,action,args},original,3,run);
+  assert.equal((await exec("create_reminder",{title:"Test",start_time:new Date(Date.now()+120000).toISOString().replace(/\.\d{3}Z$/,"Z"),repeat:"weekly"})).receiptId,"77");
+  assert.equal((await exec("send_file",{filename:"test.txt",text:"hello"})).receiptId,"66");
+  assert.equal(validateFileInput({filename:"../x.txt",text:"hello"}),null);
+  assert.equal(validateFileInput({filename:"test.pdf",text:"hello"}),null);
+});
+
+test("video and voice use provider upload receipts rather than invented media URLs",async()=>{
+  const base64=Buffer.from("000000186674797069736f6d00000000","hex").toString("base64");
+  const thumbnail="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1X0AAAAASUVORK5CYII=";
+  const uploads:string[]=[];
+  const api={
+    uploadAttachment:async(source,group,type)=>{assert.equal(group,"200");assert.equal(type,1);uploads.push(source.filename);
+      return source.filename.endsWith(".mp4")?[{fileType:"video",fileUrl:"https://video.zdn.vn/test.mp4"}]:
+        source.filename.endsWith(".m4a")?[{fileType:"others",fileUrl:"https://file.zdn.vn/test.m4a"}]:
+        [{fileType:"image",normalUrl:"https://photo.zdn.vn/test.png"}];},
+    sendVoice:async(opts)=>{assert.equal(opts.voiceUrl,"https://file.zdn.vn/test.m4a");return {msgId:"88"};},
+    sendVideo:async(opts)=>{assert.equal(opts.videoUrl,"https://video.zdn.vn/test.mp4");assert.equal(opts.thumbnailUrl,"https://photo.zdn.vn/test.png");return {msgId:"89"};}
+  } satisfies Partial<NpcActionApi>;
+  const exec=(action:NpcAction["action"],args:Record<string,unknown>)=>executeNpcActionWithApi(api as unknown as NpcActionApi,{...request,action,args},original,3,run);
+  assert.equal((await exec("send_video",{base64,thumbnail,duration_ms:1000,width:16,height:16})).receiptId,"89");
+  assert.equal((await exec("send_voice",{base64})).receiptId,"88");
+  assert.equal((await exec("send_voice",{url:"https://127.0.0.1/a.m4a"})).status,"rejected");
+  assert.equal(uploads.length,3);
+});

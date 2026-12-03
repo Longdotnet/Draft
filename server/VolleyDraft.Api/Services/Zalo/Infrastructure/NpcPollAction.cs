@@ -58,6 +58,7 @@ public sealed class NpcPollAction(
         if (job is null || job.Scope != "group" || job.Status != "waiting" ||
             job.ExpiresAt <= Now || job.CreatedAt + deadline <= Now)
             return new("inactive");
+        if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal))return new("forbidden");
         var incoming = new NpcDotEvent(job.Scope, job.AccountId, job.ThreadId, job.SenderId, job.MessageId, "");
         var accessService = new NpcDotAccess(db, config);
         async Task<bool> AuthorizedAsync()

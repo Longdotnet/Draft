@@ -147,3 +147,35 @@ async def test_group_rich_replies_are_request_bound_and_admin_all_is_fenced(tmp_
         assert (await bridge.reply_with_mentions(admin["request_id"],["@all"],"hello"))["status"]=="queued_for_zalo_delivery"
     finally:
         await bridge.close()
+
+
+async def test_native_group_actions_enforce_request_role_and_scheduled_boundary(tmp_path):
+    import json
+    calls = []
+    async def callback(url,body,headers):
+        payload=json.loads(body)
+        return httpx.Response(200,json={"challenge":payload["challenge"]}) if payload.get("type")=="verification" else httpx.Response(202)
+    async def action(request_id,kind,args):
+        calls.append((request_id,kind,args))
+        return {"status":"ok","receipt_id":"123"}
+    settings=Settings(owner_key="o"*32,api_key="a"*32,storage_key=Fernet.generate_key().decode(),
+        db_path=tmp_path/"actions.db",group_only=True)
+    bridge=DotsBridge(settings,webhook_post=callback,group_action=action)
+    meta={"source":"zalo-group","group_scope":"a"*64,"actor_scope":"b"*64,"actor_role":"super_admin"}
+    try:
+        await bridge.subscribe(subscription_params(channel="npc-group"),bridge.owner_user_id)
+        owner=await bridge.send_message("test",channel="npc-group",metadata=meta)
+        member=await bridge.send_message("test",channel="npc-group",metadata={**meta,"actor_scope":"c"*64,"actor_role":"member"})
+        scheduled=await bridge.send_message("test",channel="npc-group",metadata={**meta,"scheduled_task":True})
+        with pytest.raises(BridgeError):
+            await bridge.execute_group_action(member["request_id"],"vote_poll",{})
+        with pytest.raises(BridgeError):
+            await bridge.execute_group_action(scheduled["request_id"],"react",{"reaction":"heart"})
+        assert (await bridge.execute_group_action(owner["request_id"],"react",{"reaction":"heart"}))["status"]=="ok"
+        assert (await bridge.execute_group_action(scheduled["request_id"],"list_polls",{}))["status"]=="ok"
+        await bridge.reply_quoted(owner["request_id"],"Done")
+        with pytest.raises(BridgeError):
+            await bridge.execute_group_action(owner["request_id"],"react",{"reaction":"heart"})
+        assert len(calls)==2
+    finally:
+        await bridge.close()

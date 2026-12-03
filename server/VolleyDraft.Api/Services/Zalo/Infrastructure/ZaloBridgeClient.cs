@@ -200,10 +200,29 @@ public sealed class ZaloBridgeClient
         return await ReadAsync<NpcPollProviderReceipt>(response);
     }
 
+    internal async Task<NpcGroupActionResult> ExecuteNpcGroupActionAsync(
+        string accountId,string groupId,string actorId,string messageId,string action,JsonElement args,
+        bool allowAdmin,long deadlineUnixSeconds,CancellationToken ct)
+    {
+        using var response=await httpClient.PostAsJsonAsync("v1/npc-group-actions",
+            new {accountId,groupId,actorId,messageId,action,args,allowAdmin,deadlineUnixSeconds},ct);
+        return await ReadAsync<NpcGroupActionResult>(response);
+    }
+
     public Task<BridgeSendMessageResponse> SendNpcGroupMessageAsync(
         string accountId, string groupId, string message, string idempotencyKey, string parentMessageId) =>
         SendGroupMessagePartAsync(accountId, groupId, message, [], null, idempotencyKey,
             null, null, null, parentMessageId);
+
+    internal async Task<NpcGroupActionResult> SendNpcQuoteAsync(string accountId,string groupId,string actorId,
+        string messageId,string text,long deadlineUnixSeconds,CancellationToken ct)
+    {
+        var result=await ExecuteNpcGroupActionAsync(accountId,groupId,actorId,messageId,"quote_reply",
+            JsonSerializer.SerializeToElement(new {text}),false,deadlineUnixSeconds,ct);
+        if(result.Status=="ok"&&!string.IsNullOrWhiteSpace(result.ReceiptId))
+            await TryRememberProviderOutboundIdAsync(accountId,groupId,result.ReceiptId!,text,messageId);
+        return result;
+    }
 
     internal async Task<BridgeSendMessageResponse> SendNpcRichGroupMessageAsync(
         string accountId, string groupId, string actorId, string message, string idempotencyKey,

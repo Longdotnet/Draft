@@ -9,6 +9,7 @@ export const GOVERNED_ZALO_READ_METHODS = new Set([
   "getGroupMembersInfo",
   "getUserInfo",
   "getGroupChatHistory",
+  "getListReminder",
   "getAvatarUrlProfile",
   "getFullAvatar",
 ]);

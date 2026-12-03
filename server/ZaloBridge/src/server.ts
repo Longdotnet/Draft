@@ -27,6 +27,7 @@ import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
 import { isNpcPrivateTarget } from "./npcDotRouting.js";
 import { normalizeNpcPoll } from "./npcPoll.js";
 import { normalizeNpcRichReply } from "./npcRichReply.js";
+import { normalizeNpcGroupAction } from "./npcGroupActions.js";
 import {
   drainWebhookDeliveries,
   getWebhookDeliveryStats,
@@ -50,6 +51,7 @@ import {
   sendGroupMessage,
   sendNpcPrivateMessage,
   sendNpcRichGroupMessage,
+  executeNpcGroupAction,
   sendGroupVideo,
   undoGroupMessage,
   startListener,
@@ -357,6 +359,12 @@ app.post("/v1/npc-private-messages", async (request, response) => {
     () => zaloProviderTrafficGovernor.runWithAccount(accountId,
       () => sendNpcPrivateMessage(accountId, threadId, message, imageSource, imageCaption), "message.send"),
   ));
+});
+
+app.post("/v1/npc-group-actions",async(request,response)=>{
+  const action=normalizeNpcGroupAction(request.body);
+  if(!action){response.status(400).json({error:"Invalid NPC action"});return;}
+  response.json(await executeNpcGroupAction(action));
 });
 
 app.post("/v1/npc-group-rich-messages", async (request,response)=>{
