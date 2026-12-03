@@ -787,10 +787,10 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
             Assert.Equal(actors,delivered.Count);
             Assert.Equal(0,duplicate);
             Assert.Equal(Enumerable.Range(100000,actors).Select(i=>i.ToString()),delivered.Keys.OrderBy(x=>x));
-            Assert.InRange(peak,workers==1?1:2,workers);
             var samples=delivered.Values.OrderBy(x=>x).ToArray();
             var median = (samples[(actors-1)/2]+samples[actors/2])/2;
             output.WriteLine($"NPC RELAY BENCHMARK actors={actors} workers={workers} peak={peak} p50_ms={median:F1} p95_ms={samples[(int)Math.Ceiling(actors*.95)-1]:F1} max_ms={samples[^1]:F1} throughput={actors*1000/samples[^1]:F2} delivered={delivered.Count} duplicates={duplicate}");
+            Assert.InRange(peak,workers==1?1:2,workers);
         }
         finally { folder.Delete(true); }
     }

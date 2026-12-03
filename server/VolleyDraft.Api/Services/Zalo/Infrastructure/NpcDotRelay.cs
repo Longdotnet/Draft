@@ -754,6 +754,10 @@ public sealed class NpcDotRelayWorker(
 
     private async Task RunWorkerAsync(bool remoteOnly, CancellationToken stoppingToken)
     {
+        // Start all worker loops independently before any synchronous provider work.
+        // SQLite's async database methods may complete synchronously; without this
+        // yield, starting one loop can delay creation of the remaining loops.
+        await Task.Yield();
         while (!stoppingToken.IsCancellationRequested)
         {
             try
