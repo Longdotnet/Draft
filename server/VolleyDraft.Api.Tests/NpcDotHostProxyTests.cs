@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using VolleyDraft.Api.Services;
@@ -40,6 +41,46 @@ public sealed class NpcDotHostProxyTests
         Assert.Equal(302, context.Response.StatusCode);
         Assert.Equal("https://draft.example/consent?request_id=test", context.Response.Headers.Location.ToString());
         Assert.Contains("HttpOnly", context.Response.Headers.SetCookie.ToString());
+    }
+
+    [Fact]
+    public async Task Mcp_proxy_preserves_required_protocol_method_and_name_headers()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["NpcDot:HostEnabled"] = "true",
+            ["NPC_DOT_PUBLIC_ORIGIN"] = "https://draft.example"
+        }).Build();
+        var context = new DefaultHttpContext();
+        const string body = """{"jsonrpc":"2.0","id":"test","method":"tools/call","params":{"name":"get_current_user","arguments":{}}}""";
+        context.Request.Path = "/mcp";
+        context.Request.Method = "POST";
+        context.Request.ContentType = "application/json";
+        context.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(body));
+        context.Request.Headers["MCP-Protocol-Version"] = "2026-07-28";
+        context.Request.Headers["Mcp-Method"] = "tools/call";
+        context.Request.Headers["Mcp-Name"] = "get_current_user";
+        context.Request.Headers["Authorization"] = "Bearer test-token";
+        context.Request.Headers["Accept"] = "application/json, text/event-stream";
+        context.Request.Headers["x-zalo-bridge-key"] = "never-forward";
+        context.Response.Body = new MemoryStream();
+        var handler = new Handler(request =>
+        {
+            Assert.Equal("/mcp", request.RequestUri!.AbsolutePath);
+            Assert.Equal("2026-07-28", Assert.Single(request.Headers.GetValues("MCP-Protocol-Version")));
+            Assert.Equal("tools/call", Assert.Single(request.Headers.GetValues("Mcp-Method")));
+            Assert.Equal("get_current_user", Assert.Single(request.Headers.GetValues("Mcp-Name")));
+            Assert.Equal("test-token", request.Headers.Authorization!.Parameter);
+            Assert.False(request.Headers.Contains("x-zalo-bridge-key"));
+            Assert.Equal(body, request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"jsonrpc":"2.0","id":"test","result":{"structuredContent":{"user_id":"owner"}}}""", Encoding.UTF8, "application/json")
+            };
+        });
+        await NpcDotHostProxy.ForwardAsync(context, config, new Factory(handler));
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Contains("owner", Encoding.UTF8.GetString(((MemoryStream)context.Response.Body).ToArray()));
     }
 
     [Fact]

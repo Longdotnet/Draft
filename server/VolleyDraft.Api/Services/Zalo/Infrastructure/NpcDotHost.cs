@@ -53,6 +53,7 @@ public static class NpcDotHostProxy
     {
         "Authorization", "Accept", "Content-Type", "Origin", "Cookie",
         "MCP-Protocol-Version", "Mcp-Session-Id", "Last-Event-ID",
+        "Mcp-Method", "Mcp-Name",
         "Access-Control-Request-Method", "Access-Control-Request-Headers"
     };
     private static readonly HashSet<string> HopHeaders = new(StringComparer.OrdinalIgnoreCase)
