@@ -75,6 +75,7 @@ type BridgeSendResult = {
   sent: boolean;
   mock: boolean;
   messageId: string | null;
+  imageDelivered?: boolean;
 };
 
 type MinimalZaloApi = AvatarProfileApi & {
@@ -891,7 +892,7 @@ export async function sendNpcPrivateMessageWithApi(api: Pick<MinimalZaloApi, "se
   // must remain uncertain to avoid duplicate messages or images.
   const sent = await api.sendMessage({ msg: message, attachments: attachment ? [attachment] : undefined }, threadId, ThreadType.User);
   const messageId = normalizeId(attachment ? sent.attachment?.[0]?.msgId : sent.message?.msgId) || null;
-  return { sent: true, mock: false, messageId };
+  return { sent: true, mock: false, messageId, ...(imageSource ? { imageDelivered: !!attachment && !!messageId } : {}) };
 }
 
 export async function sendGroupVideo(request: SendGroupVideoRequest): Promise<BridgeSendResult> {

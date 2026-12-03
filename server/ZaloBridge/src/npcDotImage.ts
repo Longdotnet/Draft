@@ -2,7 +2,7 @@ import { imageSize } from "image-size";
 
 // Only established public image origins may be fetched on behalf of a Dot.
 // Do not use the generic configured-image downloader for model-provided URLs.
-const imageHosts = new Set(["upload.wikimedia.org", "images.unsplash.com", "i.imgur.com", "raw.githubusercontent.com"]);
+const imageHosts = new Set(["upload.wikimedia.org", "images.unsplash.com", "i.imgur.com", "raw.githubusercontent.com", "cdn.openai.com", "images.ctfassets.net"]);
 const maxImageBytes = 5 * 1024 * 1024;
 const inlinePattern = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
 
@@ -12,7 +12,7 @@ export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fe
   const inline = inlinePattern.exec(source);
   if (inline?.[1] && inline[2]) {
     const encoded = inline[2];
-    if (encoded.length > 62000 || encoded.length % 4 !== 0) throw new Error("Invalid NPC inline image size");
+    if (encoded.length > 240000 || encoded.length % 4 !== 0) throw new Error("Invalid NPC inline image size");
     data = Buffer.from(encoded, "base64");
     if (data.toString("base64") !== encoded) throw new Error("Invalid NPC inline image encoding");
     contentType = `image/${inline[1]}`;
@@ -20,6 +20,8 @@ export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fe
     if (source.length > 1500) throw new Error("Invalid NPC image URL size");
     const url = new URL(source);
     if (url.protocol !== "https:" || url.username || url.password || url.port || !imageHosts.has(url.hostname))
+      throw new Error("NPC image origin not allowed");
+    if (url.hostname === "images.ctfassets.net" && !url.pathname.startsWith("/kftzwdyauwt9/"))
       throw new Error("NPC image origin not allowed");
     const response = await fetcher(url, { redirect: "error", signal: AbortSignal.timeout(15000) });
     contentType = ((response.headers.get("content-type") ?? "").split(";")[0] ?? "").trim().toLowerCase();
@@ -60,6 +62,6 @@ export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fe
 
 export function npcDotImageFallback(message: string, source: string): string {
   return source.startsWith("https://") && source.length <= 1500
-    ? `${message}\n${source}`
+    ? `${message}\nKhông thể gửi ảnh đính kèm. Nguồn: ${source}`
     : `${message}\nKhông thể gửi ảnh đính kèm.`;
 }

@@ -42,6 +42,10 @@ class Backend:
             raise BridgeError("message_not_found", "Unknown request.", 404)
         return {"request_id": request_id, "text": text}
 
+    async def reply_with_image(self, request_id, caption, **kwargs):
+        self.calls.append(("image", request_id, caption, kwargs))
+        return {"request_id": request_id, "status": "queued_for_zalo_delivery"}
+
     async def send_to_app(self, text, *, channel="default", metadata=None, idempotency_key):
         self.calls.append(("send", text, channel, metadata, idempotency_key))
         payload = {"text": text, "channel": channel, "metadata": metadata or {}}
@@ -111,6 +115,7 @@ async def test_modern_discovery_and_tools_survive_sdk_wire_validation():
             "get_current_user",
             "get_message",
             "reply_to_app",
+            "reply_with_image",
             "report_progress",
             "cancel_request",
             "send_to_app",
@@ -119,6 +124,9 @@ async def test_modern_discovery_and_tools_survive_sdk_wire_validation():
         assert reply["annotations"]["idempotentHint"] is True
         assert reply["_meta"]["securitySchemes"][0]["scopes"] == ["messages:reply"]
         assert reply["securitySchemes"] == reply["_meta"]["securitySchemes"]
+        image = next(tool for tool in tools if tool["name"] == "reply_with_image")
+        assert set(image["inputSchema"]["required"]) == {"request_id", "caption"}
+        assert image["_meta"]["securitySchemes"][0]["scopes"] == ["messages:reply"]
         push = next(tool for tool in tools if tool["name"] == "send_to_app")
         assert push["annotations"]["idempotentHint"] is True
         assert push["annotations"]["readOnlyHint"] is False
@@ -187,6 +195,19 @@ async def test_reply_tools_call_backend_and_return_safe_errors():
         ).json()["result"]
         assert result["isError"] is True
         assert "message_not_found" in result["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_image_tool_is_discoverable_and_forwards_explicit_image_arguments():
+    backend = Backend()
+    async with rpc_client(backend) as call:
+        url = "https://cdn.openai.com/example.png"
+        result = (await call("tools/call", {"name": "reply_with_image", "arguments": {
+            "request_id": "req_1", "caption": "Photo", "image_url": url, "text": "Research"
+        }})).json()["result"]
+        assert result["structuredContent"]["status"] == "queued_for_zalo_delivery"
+        assert backend.calls[-1] == ("image", "req_1", "Photo", {"text": "Research", "image_url": url,
+                                                                "image_base64": None, "content_type": None})
 
 
 @pytest.mark.asyncio
@@ -275,9 +296,10 @@ async def test_authenticated_http_enforces_event_and_reply_scopes():
     async with rpc_client(backend, auth=auth, token="read-token") as call:
         assert "events" in (await call("events/list")).json()["result"]
         tools = (await call("tools/list")).json()["result"]["tools"]
-        assert not {"reply_to_app", "send_to_app"} & {tool["name"] for tool in tools}
+        assert not {"reply_to_app", "reply_with_image", "send_to_app"} & {tool["name"] for tool in tools}
         for name, arguments in (
             ("reply_to_app", {"request_id": "req_1", "text": "Done"}),
+            ("reply_with_image", {"request_id": "req_1", "caption": "Photo", "image_url": "https://cdn.openai.com/example.png"}),
             ("send_to_app", {"text": "A reminder", "idempotency_key": "reminder_1"}),
         ):
             result = (await call("tools/call", {"name": name, "arguments": arguments})).json()
@@ -288,7 +310,7 @@ async def test_authenticated_http_enforces_event_and_reply_scopes():
         error = (await call("events/list")).json()["error"]
         assert error["data"]["reason"] == "insufficient_scope"
         tools = (await call("tools/list")).json()["result"]["tools"]
-        assert {"reply_to_app", "send_to_app"} <= {tool["name"] for tool in tools}
+        assert {"reply_to_app", "reply_with_image", "send_to_app"} <= {tool["name"] for tool in tools}
         result = (
             await call(
                 "tools/call",

@@ -200,6 +200,16 @@ public sealed class NpcDotRelayTests
         Assert.Equal(NpcDotRelay.SplitReply("ordinary text"), NpcDotRelay.SplitPrivateReply("ordinary text").Select(p => p.Text));
     }
 
+    [Fact]
+    public void Explicit_image_reply_can_carry_a_compressed_file_beyond_the_old_text_limit()
+    {
+        var source = "data:image/png;base64," + new string('A', 240000);
+        var parts = NpcDotRelay.SplitPrivateReply($"![Actual image]({source})");
+        var part = Assert.Single(parts);
+        Assert.Equal(source, part.ImageSource);
+        Assert.Equal("Actual image", part.Text);
+    }
+
     private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
     private sealed class DelegateHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {

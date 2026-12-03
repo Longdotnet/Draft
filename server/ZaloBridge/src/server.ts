@@ -337,7 +337,7 @@ app.post("/v1/npc-private-messages", async (request, response) => {
   if (typeof accountId !== "string" || typeof threadId !== "string" ||
       typeof message !== "string" || !message.trim() || message.length > 1800 ||
       typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 128 ||
-      (imageSource !== undefined && (typeof imageSource !== "string" || !imageSource || imageSource.length > 64000)) ||
+      (imageSource !== undefined && (typeof imageSource !== "string" || !imageSource || imageSource.length > 241000)) ||
       (imageCaption !== undefined && (typeof imageCaption !== "string" || !imageCaption.trim() || imageCaption.length > 1800 || !imageSource))) {
     response.status(400).json({ error: "Invalid NPC private message" });
     return;

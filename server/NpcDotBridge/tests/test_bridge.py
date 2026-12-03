@@ -481,6 +481,33 @@ async def test_reply_is_correlated_persistent_and_idempotent(bridge, clock):
     assert result["replied_at"] == first["replied_at"]
 
 
+async def test_native_image_reply_is_private_durable_and_idempotent(bridge, callback):
+    await subscribe(bridge, channel="npc-personal")
+    sent = await bridge.send_message("Send photo", channel="npc-personal", metadata={"source": "zalo-private"})
+    assert await bridge.process_next()
+    assert "reply_with_image" in callback.events[-1]["payload"]["data"]["metadata"]["reply_capability"]
+    assert (await bridge.get_message(sent["request_id"]))["text"] == "Send photo"
+    url = "https://images.ctfassets.net/kftzwdyauwt9/example.png"
+    for bad_url in ("https://127.0.0.1/image.png", "https://images.ctfassets.net/other/image.png"):
+        with pytest.raises(BridgeError, match="supported public image origin"):
+            await bridge.reply_with_image(sent["request_id"], "Photo", image_url=bad_url)
+    result = await bridge.reply_with_image(sent["request_id"], "Photo", image_url=url, text="Research")
+    assert result["status"] == "queued_for_zalo_delivery"
+    assert result == await bridge.reply_with_image(sent["request_id"], "Photo", image_url=url, text="Research")
+    assert (await bridge.get_message(sent["request_id"]))["reply"] == f"Research\n![Photo]({url})"
+    with pytest.raises(BridgeError) as caught:
+        await bridge.reply_to_app(sent["request_id"], "Another reply")
+    assert caught.value.code == "reply_conflict"
+    another = await bridge.send_message("Local file", channel="npc-personal", metadata={"source": "zalo-private"})
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"x" * 100000).decode()
+    await bridge.reply_with_image(another["request_id"], "Local file", image_base64=png, content_type="image/png")
+    assert (await bridge.get_message(another["request_id"]))["reply"] == f"![Local file](data:image/png;base64,{png})"
+    unrelated = await bridge.send_message("Other", channel="npc-personal")
+    with pytest.raises(BridgeError) as caught:
+        await bridge.reply_with_image(unrelated["request_id"], "Photo", image_url=url)
+    assert caught.value.code == "image_route_not_allowed"
+
+
 async def test_concurrent_duplicate_replies_store_one_final_result(bridge):
     await subscribe(bridge)
     sent = await bridge.send_message("question")

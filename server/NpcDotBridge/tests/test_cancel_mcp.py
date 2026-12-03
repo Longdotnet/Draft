@@ -45,7 +45,7 @@ async def test_cancel_tool_discovery_and_instructions_limit_semantic_replacement
     assert "reply_to_app" in tool["description"]
     assert "does not forcibly" in tool["description"]
     mcp = create_mcp(backend, None)
-    assert mcp.version == "0.6.0"
+    assert mcp.version == "0.6.1"
     assert "Never cancel independent requests" in mcp.instructions
     assert "latest active request" in mcp.instructions
     assert "no action is needed" in mcp.instructions

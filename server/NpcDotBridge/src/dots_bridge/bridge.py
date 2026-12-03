@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -10,6 +12,7 @@ from contextlib import suppress
 from copy import deepcopy
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -34,6 +37,8 @@ from .store import Store, public_message
 from .webhooks import post_webhook, signed_body, signing_key, validate_url
 
 logger = logging.getLogger(__name__)
+NPC_IMAGE_HOSTS = {"upload.wikimedia.org", "images.unsplash.com", "i.imgur.com", "raw.githubusercontent.com", "cdn.openai.com", "images.ctfassets.net"}
+NPC_IMAGE_MAX_BASE64 = 240000
 
 
 class DotsBridge:
@@ -368,6 +373,15 @@ class DotsBridge:
             )
         now = time.time()
         request_id, event_id = "req_" + uuid4().hex, "evt_" + uuid4().hex
+        event_metadata = message.metadata
+        if message.channel == "npc-personal" and message.metadata.get("source") == "zalo-private":
+            event_metadata = {**message.metadata, "reply_capability": (
+                "Zalo supports native photo attachments. For image requests call reply_with_image "
+                "with the same request_id, direct image_url OR image_base64/content_type, caption and optional text. "
+                "If only the older reply_to_app tool is visible, put ![caption](direct HTTPS image URL) "
+                "on its own line in the final text; the relay uploads the actual image. "
+                "Use image URLs, not article pages. Do not claim delivery before the relay sends it."
+            )}
         event = {
             "eventId": event_id,
             "name": EVENT_NAME,
@@ -377,7 +391,7 @@ class DotsBridge:
                 "request_id": request_id,
                 "text": message.text,
                 "channel": message.channel,
-                "metadata": message.metadata,
+                "metadata": event_metadata,
             },
         }
         event_json = json.dumps(event, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -436,6 +450,51 @@ class DotsBridge:
     async def reply_to_app(self, request_id: str, text: str) -> dict:
         if not isinstance(text, str) or not text.strip() or len(text) > 64000:
             raise BridgeError("invalid_reply", "Reply must contain 1–64000 characters.", 422)
+        return await self._save_final_reply(request_id, text)
+
+    async def reply_with_image(self, request_id: str, caption: str, *, text: str = "",
+                               image_url: str | None = None, image_base64: str | None = None,
+                               content_type: str | None = None) -> dict:
+        """Persist one private Zalo image reply using the existing durable final-reply fence."""
+        request = await self.get_message(request_id)
+        if request["channel"] != "npc-personal" or request["metadata"].get("source") != "zalo-private":
+            raise BridgeError("image_route_not_allowed", "Image replies require a private NPC Zalo request.", 403)
+        if bool(image_url) == bool(image_base64):
+            raise BridgeError("invalid_image", "Provide exactly one image_url or image_base64.", 422)
+        if not caption.strip() or len(caption) > 180 or any(c in caption for c in "]\r\n") or len(text) > 4000:
+            raise BridgeError("invalid_image", "Use a single-line caption (1–180 characters) and up to 4000 text characters.", 422)
+        if image_url:
+            try:
+                url = urlsplit(image_url)
+                allowed = (url.scheme == "https" and url.hostname in NPC_IMAGE_HOSTS and not url.username
+                           and not url.password and url.port in (None, 443) and len(image_url) <= 1500
+                           and not re.search(r"[\s()]", image_url))
+                if url.hostname == "images.ctfassets.net":
+                    allowed = allowed and url.path.startswith("/kftzwdyauwt9/")
+            except ValueError:
+                allowed = False
+            if not allowed:
+                raise BridgeError("invalid_image", "Use a direct HTTPS image URL from a supported public image origin.", 422)
+            source = image_url
+        else:
+            if content_type not in {"image/png", "image/jpeg", "image/webp"} or not image_base64 or len(image_base64) > NPC_IMAGE_MAX_BASE64:
+                raise BridgeError("invalid_image", "Provide PNG/JPEG/WebP base64 up to 240000 characters.", 422)
+            try:
+                raw = base64.b64decode(image_base64, validate=True)
+                valid = base64.b64encode(raw).decode("ascii") == image_base64 and (
+                    (content_type == "image/png" and raw.startswith(b"\x89PNG\r\n\x1a\n")) or
+                    (content_type == "image/jpeg" and raw.startswith(b"\xff\xd8\xff")) or
+                    (content_type == "image/webp" and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+                )
+            except (ValueError, binascii.Error):
+                valid = False
+            if not valid:
+                raise BridgeError("invalid_image", "Image bytes do not match the declared format.", 422)
+            source = f"data:{content_type};base64,{image_base64}"
+        result = await self._save_final_reply(request_id, f"{text.rstrip()}\n![{caption.strip()}]({source})".lstrip("\n"))
+        return {"request_id": result["request_id"], "replied_at": result["replied_at"], "status": "queued_for_zalo_delivery"}
+
+    async def _save_final_reply(self, request_id: str, text: str) -> dict:
         try:
             text.encode("utf-8")
         except UnicodeError:

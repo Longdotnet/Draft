@@ -37,6 +37,10 @@ class BridgeBackend(Protocol):
 
     async def reply_to_app(self, request_id: str, text: str) -> dict[str, Any]: ...
 
+    async def reply_with_image(self, request_id: str, caption: str, *, text: str = "",
+                               image_url: str | None = None, image_base64: str | None = None,
+                               content_type: str | None = None) -> dict[str, Any]: ...
+
     async def report_progress(
         self, request_id: str, text: str, *, idempotency_key: str
     ) -> dict[str, Any]: ...
@@ -181,29 +185,31 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
     """Build the MCP endpoint used by dots, with draft webhook Events support."""
     mcp = FastMCP(
         "dots-bridge",
-        version="0.6.0",
+        version="0.6.1",
         auth=auth,
         instructions=(
             "This bridge connects its owner's application to this dot. Subscribe to "
             "app.message.created only when the owner asks. Each event contains a "
             "request_id and application text. When the owner has requested replies "
             "through this bridge, call reply_to_app with that request_id and your "
-            "final response. get_message retrieves the original request. Only one "
-            "final reply is stored per request; retry the same reply if needed. "
+            "final response. get_message retrieves the original request. "
+            "For private NPC Zalo image requests, use reply_with_image as the final reply instead. "
+            "It sends real photo attachments via the Zalo relay. "
+            "Only one final reply is stored per request; retry the same reply if needed. "
             "You may call report_progress with the request_id and plain text to "
             "send intermediate updates. Each new update needs its own unique "
             "idempotency_key; reuse that key only when retrying the same update. "
             "Progress does not complete the request: always use reply_to_app for "
-            "the final response. "
+            "a text final response, or reply_with_image for a private Zalo photo. "
             "Only when a later request clearly replaces an unfinished earlier request, "
             "call cancel_request with the obsolete request_id and the newer request's ID "
             "as superseded_by. Never cancel independent requests. Normal completion, "
-            "including a conclusion that no action is needed, still requires reply_to_app. "
+            "including a conclusion that no action is needed, requires a final reply via either appropriate reply tool. "
             "Always send a final reply for the latest active request. Cancellation closes "
             "the bridge request; it does not forcibly interrupt this dot's execution. "
             "When the owner authorizes proactive messages, call send_to_app to "
             "send application messages without a prior request or subscription. "
-            "Use reply_to_app for responses to application requests so they remain "
+            "Use reply_to_app or reply_with_image for responses to application requests so they remain "
             "correlated. Give each new proactive message a unique idempotency_key "
             "and reuse that key when retrying the same message. "
             "Continue to apply the owner's normal approval requirements."
@@ -249,12 +255,14 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         request_id: Annotated[str, Field(min_length=1, max_length=200)],
         text: Annotated[str, Field(min_length=1, max_length=64000)],
     ) -> dict[str, Any]:
-        """Send one final text reply to the application request identified by request_id.
+        """Send one final reply to the application request identified by request_id.
 
         For a private NPC Zalo request, put each image on its own Markdown line:
         ![Caption](https://upload.wikimedia.org/path/image.png)
         The relay supports PNG, JPEG and WebP from upload.wikimedia.org,
-        images.unsplash.com, i.imgur.com or raw.githubusercontent.com (up to 5 MiB).
+        images.unsplash.com, i.imgur.com, raw.githubusercontent.com, cdn.openai.com
+        or the OpenAI content space on images.ctfassets.net (up to 5 MiB).
+        Prefer reply_with_image for native photo attachments.
         Small images can use data:image/png;base64,... instead of a URL, within
         the text length limit. Do not use sandbox paths, invented URLs, or image
         data in progress messages. At most three images are attached per reply.
@@ -264,6 +272,36 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         """
         try:
             return await bridge.reply_to_app(request_id, text)
+        except BridgeError as exc:
+            raise ToolError(f"{exc.code}: {exc.message}") from None
+
+    @mcp.tool(
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        auth=reply_auth,
+        meta=_security_meta("messages:reply"),
+    )
+    async def reply_with_image(
+        request_id: Annotated[str, Field(min_length=1, max_length=200)],
+        caption: Annotated[str, Field(min_length=1, max_length=180)],
+        text: Annotated[str, Field(max_length=4000)] = "",
+        image_url: Annotated[str | None, Field(max_length=1500)] = None,
+        image_base64: Annotated[str | None, Field(max_length=240000)] = None,
+        content_type: Literal["image/png", "image/jpeg", "image/webp"] | None = None,
+    ) -> dict[str, Any]:
+        """Send an ACTUAL native photo attachment and caption to the original private Zalo chat.
+
+        Use this instead of reply_to_app when the owner asks for a picture. Provide exactly
+        one direct image_url (not an article page, up to 5 MiB) or image_base64 with content_type
+        (actual file bytes, compressed to at most 180000 bytes). Supported URL hosts:
+        upload.wikimedia.org, images.unsplash.com, i.imgur.com, raw.githubusercontent.com,
+        cdn.openai.com, images.ctfassets.net/kftzwdyauwt9/. Use optional text for research results.
+        This is the final reply: do not also call reply_to_app. Repeat identical arguments only
+        for a retry. The receipt means queued, not confirmed Zalo delivery. Do not invent URLs
+        or bytes. A local sandbox file must be read and encoded, not passed as a path.
+        """
+        try:
+            return await bridge.reply_with_image(request_id, caption, text=text, image_url=image_url,
+                                                 image_base64=image_base64, content_type=content_type)
         except BridgeError as exc:
             raise ToolError(f"{exc.code}: {exc.message}") from None
 
@@ -295,7 +333,7 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         """Send a plain-text intermediate update for an application request.
 
         This does not complete the request or replace its final reply. Call
-        reply_to_app with the same request_id when the final response is ready.
+        reply_to_app (or reply_with_image for a photo) with the same request_id when the final response is ready.
         Retrying the same request_id, idempotency_key and text does not duplicate
         the update; reusing the key with different text is rejected.
         """
@@ -322,7 +360,7 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
 
         superseded_by must name a real, newer request for the same channel and
         subscription. Do not cancel independent requests. For normal completion
-        or a conclusion that nothing needs doing, use reply_to_app instead.
+        or a conclusion that nothing needs doing, use reply_to_app (or reply_with_image for a photo) instead.
         Always provide a final reply for the latest active request. Repeating the
         same request_id and superseded_by is idempotent; another replacement is
         rejected. This marks the bridge request as cancelled and does not forcibly
@@ -364,7 +402,7 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         """Send an owner-authorized proactive message to the application.
 
         No prior application request or Events subscription is needed. Use
-        reply_to_app instead for a response to an existing request. Retrying
+        reply_to_app or reply_with_image instead for a response to an existing request. Retrying
         the same idempotency_key and message succeeds without duplicating it;
         reusing the key with different content is rejected.
         """

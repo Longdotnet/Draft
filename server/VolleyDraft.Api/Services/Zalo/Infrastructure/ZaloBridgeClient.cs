@@ -185,7 +185,7 @@ public sealed class ZaloBridgeClient
         var imageCaption = imageSource is null ? null : message;
         if (imageSource is not null)
             message += imageSource.StartsWith("https://", StringComparison.Ordinal)
-                ? "\n" + imageSource : "\nKhông thể gửi ảnh đính kèm.";
+                ? "\nKhông thể gửi ảnh đính kèm. Nguồn: " + imageSource : "\nKhông thể gửi ảnh đính kèm.";
         using var response = await httpClient.PostAsJsonAsync(
             "v1/npc-private-messages", new { accountId, threadId, message, idempotencyKey, imageSource, imageCaption }, cancellationToken);
         return await ReadAsync<BridgeSendMessageResponse>(response);
@@ -828,7 +828,7 @@ public sealed record BridgeHistoricalMessage(
 public sealed record BridgeListenerResponse(string AccountId, string BotId, long StartedAt, int GroupCount);
 public sealed record BridgeStopListenerResponse(bool Stopped);
 public sealed record BridgeOutgoingMention(string Uid, int Pos, int Len);
-public sealed record BridgeSendMessageResponse(bool Sent, bool Mock, string? MessageId = null);
+public sealed record BridgeSendMessageResponse(bool Sent, bool Mock, string? MessageId = null, bool? ImageDelivered = null);
 public sealed record BridgeSendVideoResponse(bool Sent, bool Mock, string? MessageId = null);
 public sealed record BridgeUndoMessageResponse(bool Undone, string MessageId, int? Status = null);
 public sealed record BridgeSendStickerResponse(bool Sent, bool Mock, string? MessageId = null);

@@ -140,7 +140,7 @@ public sealed class NpcDotRelay(
                     if (replyStatus == "replied")
                     {
                         var reply = value.GetProperty("reply").GetString();
-                        if (string.IsNullOrWhiteSpace(reply) || reply.Length > 64000)
+                        if (string.IsNullOrWhiteSpace(reply) || reply.Length > (job.Scope == "private" ? 250000 : 64000))
                             Finish(job, "failed", "invalid_reply");
                         else
                         {
@@ -190,6 +190,8 @@ public sealed class NpcDotRelay(
                     {
                         job.ReplyPart++;
                         Trace(job.Id, job.RequestId, "zalo_part_delivered");
+                        if (part.ImageSource is not null)
+                            Trace(job.Id, job.RequestId, sent.ImageDelivered == true ? "zalo_image_delivered" : "zalo_image_fallback_or_unverified");
                         if (job.ReplyPart >= parts.Count) Finish(job, "done", null);
                         else { job.Status = "ready"; job.NextAt = Now; }
                     }
@@ -336,12 +338,12 @@ public sealed class NpcDotRelay(
 
     internal sealed record NpcReplyPart(string Text, string? ImageSource = null);
 
-    // Keep the text-only MCP contract and encrypted durable reply. An image on its
+    // Keep the encrypted durable reply, including the explicit MCP image tool. An image on its
     // own line becomes a separate private send part, with the usual delivery fence.
     internal static IReadOnlyList<NpcReplyPart> SplitPrivateReply(string text)
     {
         var matches = Regex.Matches(text,
-            @"(?m)^[ \t]*!\[(?<alt>[^\]\r\n]{0,180})\]\((?<src>https://[^\s()]{1,1500}|data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]{1,62000})\)[ \t]*\r?$");
+            @"(?m)^[ \t]*!\[(?<alt>[^\]\r\n]{0,180})\]\((?<src>https://[^\s()]{1,1500}|data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]{1,240000})\)[ \t]*\r?$");
         var parts = new List<NpcReplyPart>();
         var start = 0;
         var images = 0;

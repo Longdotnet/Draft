@@ -33,8 +33,18 @@ test("NPC public image download validates origin, redirect policy, MIME and boun
   assert.equal(calls, 1);
   await assert.rejects(loadNpcDotImage(publicUrl, async () => new Response("not an image", { headers: { "content-type": "image/png" } })), /does not match/);
   await assert.rejects(loadNpcDotImage(publicUrl, async () => new Response(new Uint8Array(5 * 1024 * 1024 + 1), { headers: { "content-type": "image/png" } })), /size limit/);
-  assert.equal(npcDotImageFallback("Caption", publicUrl), `Caption\n${publicUrl}`);
+  assert.equal(npcDotImageFallback("Caption", publicUrl), `Caption\nKhông thể gửi ảnh đính kèm. Nguồn: ${publicUrl}`);
   assert.doesNotMatch(npcDotImageFallback("Caption", "data:image/png;base64,abc"), /base64/);
+});
+
+test("OpenAI image CDN scope is allowed but unrelated Contentful spaces are blocked", async () => {
+  const openaiUrl = "https://images.ctfassets.net/kftzwdyauwt9/example.png";
+  const fetcher: typeof fetch = async (url) => {
+    assert.equal(String(url), openaiUrl);
+    return new Response(new Uint8Array(png), { headers: { "content-type": "image/png" } });
+  };
+  assert.deepEqual((await loadNpcDotImage(openaiUrl, fetcher)).data, png);
+  await assert.rejects(loadNpcDotImage("https://images.ctfassets.net/other/example.png", fetcher), /origin not allowed/);
 });
 
 test("private provider send uses an actual attachment, verifies its receipt and falls back before sending", async () => {
@@ -58,8 +68,10 @@ test("private provider send uses an actual attachment, verifies its receipt and 
       return { message: { msgId: "fallback-receipt" } };
     },
   };
-  assert.equal((await sendNpcPrivateMessageWithApi(api, "owner", "Fallback", inline, "Caption")).messageId, "photo-receipt");
+  assert.deepEqual(await sendNpcPrivateMessageWithApi(api, "owner", "Fallback", inline, "Caption"),
+    { sent: true, mock: false, messageId: "photo-receipt", imageDelivered: true });
   assert.equal((await sendNpcPrivateMessageWithApi(api, "owner", "Fallback", inline, "Caption")).messageId, null);
-  assert.equal((await sendNpcPrivateMessageWithApi(api, "owner", "Caption\nhttps://untrusted.example/image.png", "https://untrusted.example/image.png", "Caption")).messageId, "fallback-receipt");
+  assert.deepEqual(await sendNpcPrivateMessageWithApi(api, "owner", "Caption\nhttps://untrusted.example/image.png", "https://untrusted.example/image.png", "Caption"),
+    { sent: true, mock: false, messageId: "fallback-receipt", imageDelivered: false });
   assert.equal(sends, 3);
 });
