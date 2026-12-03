@@ -16,6 +16,7 @@ import {
 import { wrapProviderReadApi } from "./providerApiBoundary.js";
 import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
 import { isNpcPrivateTarget, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
+import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
 import type {
   BridgeBoardPage,
   BridgeGroup,
@@ -180,6 +181,7 @@ type MinimalMessage = {
     dName?: string;
     ts?: string;
     content?: unknown;
+    msgType?: string;
     mentions?: Array<{ uid?: string; pos?: number; len?: number }>;
     quote?: RawMessageQuote;
   };
@@ -537,6 +539,7 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
     senderId: normalizeMemberId(message.data.uidFrom),
     messageId: normalizeId(message.data.msgId || message.data.cliMsgId),
     content: message.data.content,
+    msgType: message.data.msgType,
     isSelf: message.isSelf,
     kind: message.type === ThreadType.User ? "private" : message.type === ThreadType.Group ? "group" : "other",
     trackedGroup: listener.groupIds.has(normalizeId(message.threadId)),
@@ -865,14 +868,29 @@ export async function sendGroupMessage(request: SendGroupMessageRequest) {
   return sendGroupMessageCore(request);
 }
 
-export async function sendNpcPrivateMessage(accountId: string, threadId: string, message: string): Promise<BridgeSendResult> {
+export async function sendNpcPrivateMessage(accountId: string, threadId: string, message: string, imageSource?: string, imageCaption?: string): Promise<BridgeSendResult> {
   if (!isNpcPrivateTarget(accountId, threadId)) throw new Error("NPC private target not authorized");
   const listener = activeListeners.get(accountId);
   if (!listener) throw new Error("Zalo listener is not active for this account");
   if (mockMode) return { sent: true, mock: true, messageId: null };
   if (!listener.api) throw new Error("Zalo provider API is not available");
-  const sent = await listener.api.sendMessage({ msg: message }, threadId, ThreadType.User);
-  const messageId = normalizeId(sent.message?.msgId) || null;
+  return sendNpcPrivateMessageWithApi(listener.api, threadId, message, imageSource, imageCaption);
+}
+
+export async function sendNpcPrivateMessageWithApi(api: Pick<MinimalZaloApi, "sendMessage">, threadId: string,
+  message: string, imageSource?: string, imageCaption?: string): Promise<BridgeSendResult> {
+  let attachment: Awaited<ReturnType<typeof loadNpcDotImage>> | undefined;
+  if (imageSource) {
+    try {
+      attachment = await loadNpcDotImage(imageSource);
+      message = imageCaption ?? message;
+    }
+    catch { if (!imageCaption) message = npcDotImageFallback(message, imageSource); }
+  }
+  // Only fall back before calling the provider; a failed/ambiguous provider send
+  // must remain uncertain to avoid duplicate messages or images.
+  const sent = await api.sendMessage({ msg: message, attachments: attachment ? [attachment] : undefined }, threadId, ThreadType.User);
+  const messageId = normalizeId(attachment ? sent.attachment?.[0]?.msgId : sent.message?.msgId) || null;
   return { sent: true, mock: false, messageId };
 }
 

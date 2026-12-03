@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using VolleyDraft.Api.Data;
 using VolleyDraft.Api.Models;
@@ -166,7 +167,8 @@ public sealed class NpcDotRelay(
             }
             else
             {
-                var parts = SplitReply(protector.Unprotect(job.ReplyCipher!));
+                var reply = protector.Unprotect(job.ReplyCipher!);
+                var parts = job.Scope == "private" ? SplitPrivateReply(reply) : SplitReply(reply).Select(text => new NpcReplyPart(text)).ToArray();
                 if (job.ReplyPart >= parts.Count) Finish(job, "done", null);
                 else
                 {
@@ -180,8 +182,8 @@ public sealed class NpcDotRelay(
                     var idempotency = $"npc-dot:{job.Id}:{job.ReplyPart}";
                     var part = parts[job.ReplyPart];
                     var sent = job.Scope == "private"
-                        ? await zalo.SendNpcPrivateMessageAsync(job.AccountId, job.ThreadId, part, idempotency, ct)
-                        : await zalo.SendNpcGroupMessageAsync(job.AccountId, job.ThreadId, part, idempotency, job.MessageId);
+                        ? await zalo.SendNpcPrivateMessageAsync(job.AccountId, job.ThreadId, part.Text, idempotency, ct, part.ImageSource)
+                        : await zalo.SendNpcGroupMessageAsync(job.AccountId, job.ThreadId, part.Text, idempotency, job.MessageId);
                     if (!sent.Sent || sent.Mock || string.IsNullOrWhiteSpace(sent.MessageId))
                         Finish(job, "uncertain", "provider_receipt_missing");
                     else
@@ -330,6 +332,32 @@ public sealed class NpcDotRelay(
         job.Status = status;
         job.LastError = error;
         job.TextCipher = job.ReplyCipher = null;
+    }
+
+    internal sealed record NpcReplyPart(string Text, string? ImageSource = null);
+
+    // Keep the text-only MCP contract and encrypted durable reply. An image on its
+    // own line becomes a separate private send part, with the usual delivery fence.
+    internal static IReadOnlyList<NpcReplyPart> SplitPrivateReply(string text)
+    {
+        var matches = Regex.Matches(text,
+            @"(?m)^[ \t]*!\[(?<alt>[^\]\r\n]{0,180})\]\((?<src>https://[^\s()]{1,1500}|data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]{1,62000})\)[ \t]*\r?$");
+        var parts = new List<NpcReplyPart>();
+        var start = 0;
+        var images = 0;
+        foreach (Match match in matches)
+        {
+            parts.AddRange(SplitReply(text[start..match.Index]).Select(value => new NpcReplyPart(value)));
+            var source = match.Groups["src"].Value;
+            var caption = match.Groups["alt"].Value.Trim();
+            if (++images <= 3)
+                parts.Add(new NpcReplyPart(caption.Length > 0 ? caption : "Ảnh", source));
+            else
+                parts.Add(new NpcReplyPart(source.StartsWith("https://", StringComparison.Ordinal) ? source : "Ảnh vượt giới hạn gửi của NPC."));
+            start = match.Index + match.Length;
+        }
+        parts.AddRange(SplitReply(text[start..]).Select(value => new NpcReplyPart(value)));
+        return parts;
     }
 
     internal static IReadOnlyList<string> SplitReply(string text)

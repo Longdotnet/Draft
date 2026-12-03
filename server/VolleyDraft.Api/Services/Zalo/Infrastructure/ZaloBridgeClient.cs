@@ -177,10 +177,17 @@ public sealed class ZaloBridgeClient
     }
 
     public async Task<BridgeSendMessageResponse> SendNpcPrivateMessageAsync(
-        string accountId, string threadId, string message, string idempotencyKey, CancellationToken cancellationToken)
+        string accountId, string threadId, string message, string idempotencyKey, CancellationToken cancellationToken,
+        string? imageSource = null)
     {
+        // A bridge running the previous revision ignores media fields. Keep a
+        // useful text fallback even during a rolling deployment.
+        var imageCaption = imageSource is null ? null : message;
+        if (imageSource is not null)
+            message += imageSource.StartsWith("https://", StringComparison.Ordinal)
+                ? "\n" + imageSource : "\nKhông thể gửi ảnh đính kèm.";
         using var response = await httpClient.PostAsJsonAsync(
-            "v1/npc-private-messages", new { accountId, threadId, message, idempotencyKey }, cancellationToken);
+            "v1/npc-private-messages", new { accountId, threadId, message, idempotencyKey, imageSource, imageCaption }, cancellationToken);
         return await ReadAsync<BridgeSendMessageResponse>(response);
     }
 

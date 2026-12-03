@@ -48,8 +48,10 @@ public sealed class NpcDotRelayTests
         Assert.Null(NpcDotRouting.Resolve(Config(), Private));
     }
 
-    [Fact]
-    public async Task Queue_is_durable_deduplicates_and_delivers_only_to_original_private_chat()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Queue_is_durable_deduplicates_and_delivers_only_to_original_private_chat(bool includeImage)
     {
         var ct = CancellationToken.None;
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -69,6 +71,8 @@ public sealed class NpcDotRelayTests
         var progressReady = false;
         var wake = new NpcDotWake();
         var sentTexts = new List<string>();
+        var sentImages = new List<string>();
+        const string imageUrl = "https://upload.wikimedia.org/example.png";
         var remote = new DelegateHandler(async request =>
         {
             Assert.Equal("personal.example", request.RequestUri!.Host);
@@ -87,7 +91,7 @@ public sealed class NpcDotRelayTests
                     ? new[] { new { sequence = 7, kind = "progress", request_id = "req_1", channel = "npc-personal", text = "Working" } }
                     : [] });
             return Json(new { request_id = "req_1", channel = "npc-personal", subscription_id = "sub_personal",
-                reply_status = replyReady ? "replied" : "pending", delivery_status = "accepted", reply = replyReady ? "PONG NPC" : null });
+                reply_status = replyReady ? "replied" : "pending", delivery_status = "accepted", reply = replyReady ? (includeImage ? "PONG NPC\n![Example image](" + imageUrl + ")" : "PONG NPC") : null });
         });
         var transport = new DelegateHandler(async request =>
         {
@@ -95,7 +99,14 @@ public sealed class NpcDotRelayTests
             Assert.Equal("/v1/npc-private-messages", request.RequestUri!.AbsolutePath);
             var payload = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>();
             Assert.Equal("owner", payload.GetProperty("threadId").GetString());
-            sentTexts.Add(payload.GetProperty("message").GetString()!);
+            var message = payload.GetProperty("message").GetString()!.TrimEnd();
+            if (payload.TryGetProperty("imageSource", out var image) && image.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                sentImages.Add(image.GetString()!);
+                Assert.Contains(imageUrl, message);
+                message = payload.GetProperty("imageCaption").GetString()!;
+            }
+            sentTexts.Add(message);
             return Json(new { sent = true, mock = false, messageId = "zalo-receipt" });
         });
         using var http = new HttpClient(transport) { BaseAddress = new Uri("http://localhost:3000/") };
@@ -139,6 +150,7 @@ public sealed class NpcDotRelayTests
             wake.Signal(replyChanged: true);
             Assert.True(await Relay(worker).RunOneAsync(ct));
             Assert.True(await Relay(worker).RunOneAsync(ct));
+            if (includeImage) Assert.True(await Relay(worker).RunOneAsync(ct));
             var row = await worker.NpcDotJobs.AsNoTracking().SingleAsync(ct);
             Assert.Equal("done", row.Status);
             Assert.Null(row.TextCipher);
@@ -146,8 +158,11 @@ public sealed class NpcDotRelayTests
             Assert.False(await Relay(worker).RunOneAsync(ct));
         }
         Assert.Equal(1, submits);
-        Assert.Equal(3, sends);
-        Assert.Equal(new[] { "Mình đã nhận yêu cầu, đang xử lý nhé.", "Working", "PONG NPC" }, sentTexts);
+        Assert.Equal(includeImage ? 4 : 3, sends);
+        Assert.Equal(includeImage ? new[] { imageUrl } : Array.Empty<string>(), sentImages);
+        var expected = new List<string> { "Mình đã nhận yêu cầu, đang xử lý nhé.", "Working", "PONG NPC" };
+        if (includeImage) expected.Add("Example image");
+        Assert.Equal(expected, sentTexts);
     }
 
     [Fact]
@@ -169,6 +184,20 @@ public sealed class NpcDotRelayTests
         var parts = NpcDotRelay.SplitReply(text);
         Assert.Equal(text, string.Concat(parts));
         Assert.All(parts, part => Assert.InRange(part.Length, 1, 1800));
+    }
+
+    [Fact]
+    public void Private_reply_keeps_image_parts_separate_and_limits_attachments()
+    {
+        const string url = "https://upload.wikimedia.org/example.png";
+        const string inline = "data:image/png;base64,aGVsbG8=";
+        var parts = NpcDotRelay.SplitPrivateReply($"Hello\n![First]({url})\n![Second]({inline})\n![Third]({url})\n![Fourth]({inline})\nBye");
+        Assert.Equal(new[] { url, inline, url }, parts.Where(p => p.ImageSource != null).Select(p => p.ImageSource));
+        Assert.Contains(parts, p => p.Text == "Hello\n");
+        Assert.Contains(parts, p => p.Text == "First" && p.ImageSource == url);
+        Assert.DoesNotContain(parts, p => p.Text.Contains("base64"));
+        Assert.Equal("\nBye", parts.Last().Text);
+        Assert.Equal(NpcDotRelay.SplitReply("ordinary text"), NpcDotRelay.SplitPrivateReply("ordinary text").Select(p => p.Text));
     }
 
     private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) { Content = JsonContent.Create(value) };

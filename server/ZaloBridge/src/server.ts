@@ -330,11 +330,15 @@ app.get("/v1/listeners", (_request, response) => {
 });
 
 app.post("/v1/npc-private-messages", async (request, response) => {
-  const body = request.body as { accountId?: unknown; threadId?: unknown; message?: unknown; idempotencyKey?: unknown };
+  const body = request.body as { accountId?: unknown; threadId?: unknown; message?: unknown; idempotencyKey?: unknown; imageSource?: unknown; imageCaption?: unknown };
   const { accountId, threadId, message, idempotencyKey } = body;
+  const imageSource = body.imageSource ?? undefined;
+  const imageCaption = body.imageCaption ?? undefined;
   if (typeof accountId !== "string" || typeof threadId !== "string" ||
       typeof message !== "string" || !message.trim() || message.length > 1800 ||
-      typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 128) {
+      typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 128 ||
+      (imageSource !== undefined && (typeof imageSource !== "string" || !imageSource || imageSource.length > 64000)) ||
+      (imageCaption !== undefined && (typeof imageCaption !== "string" || !imageCaption.trim() || imageCaption.length > 1800 || !imageSource))) {
     response.status(400).json({ error: "Invalid NPC private message" });
     return;
   }
@@ -344,9 +348,9 @@ app.post("/v1/npc-private-messages", async (request, response) => {
   }
   response.json(await outboundNpcPrivateIdempotency.run(
     { accountId, groupId: threadId, idempotencyKey },
-    { message },
+    imageSource ? { message, imageSource, imageCaption } : { message },
     () => zaloProviderTrafficGovernor.runWithAccount(accountId,
-      () => sendNpcPrivateMessage(accountId, threadId, message), "message.send"),
+      () => sendNpcPrivateMessage(accountId, threadId, message, imageSource, imageCaption), "message.send"),
   ));
 });
 

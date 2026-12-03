@@ -34,3 +34,16 @@ test("groups explicitly opt in, scoped to the configured tracked group", () => {
   assert.equal(selectNpcDotEvent(group, { ...config, groupEnabled: false }), null);
   assert.equal(selectNpcDotEvent(dm, { ...config, enabled: false }), null);
 });
+
+test("owner link preview retains URL and text without routing arbitrary attachments", () => {
+  const content = { href: "https://github.com/Longdotnet/Draft", title: "Review this repo", description: "New feature" };
+  for (const msgType of ["webchat", "chat.link"]) {
+    assert.equal(selectNpcDotEvent({ ...dm, msgType, content }, config)?.text,
+      "https://github.com/Longdotnet/Draft\nReview this repo\nNew feature");
+  }
+  assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.photo", content }, config), null);
+  assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.link", content: { href: "file:///secret" } }, config), null);
+  assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.link", content, senderId: "stranger" }, config), null);
+  assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.link", kind: "group", threadId: "allowed", trackedGroup: true,
+    content: { ...content, title: "/dot implicit" } }, config), null);
+});

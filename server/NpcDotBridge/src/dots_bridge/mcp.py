@@ -251,6 +251,14 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
     ) -> dict[str, Any]:
         """Send one final text reply to the application request identified by request_id.
 
+        For a private NPC Zalo request, put each image on its own Markdown line:
+        ![Caption](https://upload.wikimedia.org/path/image.png)
+        The relay supports PNG, JPEG and WebP from upload.wikimedia.org,
+        images.unsplash.com, i.imgur.com or raw.githubusercontent.com (up to 5 MiB).
+        Small images can use data:image/png;base64,... instead of a URL, within
+        the text length limit. Do not use sandbox paths, invented URLs, or image
+        data in progress messages. At most three images are attached per reply.
+
         Repeating the same request_id and text succeeds without duplicating the
         reply. A different second final reply for the same request is rejected.
         """
