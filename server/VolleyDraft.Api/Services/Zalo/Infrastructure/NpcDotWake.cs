@@ -30,10 +30,12 @@ public sealed class NpcDotChangeWorker(
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         if (!NpcDotRouting.Enabled(config) || !config.GetValue("NpcDot:HostEnabled", false) ||
-            !config.GetValue("NpcDot:PerformanceV2", true) ||
-            !Uri.TryCreate(config["NpcDot:Personal:BaseUrl"], UriKind.Absolute, out var origin) ||
+            !config.GetValue("NpcDot:PerformanceV2", true)) return;
+        var group = NpcDotRouting.EmbeddedGroupRoute(config);
+        if (!Uri.TryCreate(NpcDotRouting.GroupOnly(config) ? group?.BaseUrl.AbsoluteUri :
+                config["NpcDot:Personal:BaseUrl"], UriKind.Absolute, out var origin) ||
             origin.AbsoluteUri.TrimEnd('/') != "http://127.0.0.1:8765") return;
-        var key = config["NpcDot:Personal:ApiKey"];
+        var key = NpcDotRouting.GroupOnly(config) ? group?.ApiKey : config["NpcDot:Personal:ApiKey"];
         if (string.IsNullOrWhiteSpace(key)) return;
         var cursor = "";
         while (!ct.IsCancellationRequested)

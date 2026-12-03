@@ -131,6 +131,11 @@ def create_app(
             )
 
     async def health(request):
+        if settings.group_only:
+            subscriptions = await bridge.list_subscriptions()
+            active = sum(s["channel"] == "npc-group" for s in subscriptions)
+            return JSONResponse({"status": "ok", "profile": "group-only",
+                                 "groupReady": active == 1, "activeGroupSubscriptions": active})
         return JSONResponse({"status": "ok"})
 
     async def subscriptions(request: Request):

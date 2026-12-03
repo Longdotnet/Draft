@@ -51,6 +51,79 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         Assert.Null(NpcDotRouting.Resolve(Config(), Private));
     }
 
+    [Fact]
+    public async Task Embedded_group_conversion_blocks_personal_ai_and_uses_only_group_channel()
+    {
+        var ct = CancellationToken.None;
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        var options = new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options;
+        var values = Settings();
+        values["NpcDot:HostEnabled"] = "true";
+        values["NPC_DOT_API_KEY"] = new string('x', 32);
+        values["NpcDot:GroupEnabled"] = "false";
+        var config = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        Assert.True(NpcDotRouting.GroupOnly(config));
+        Assert.Equal(NpcDotRouting.LocalPrivateChannel, NpcDotRouting.Resolve(config, Private)?.Channel);
+        Assert.Null(NpcDotRouting.Resolve(config, Group));
+        var group = Group with { SenderId = "owner" };
+        var route = NpcDotRouting.Resolve(config, group);
+        Assert.Equal("npc-group", route?.Channel);
+        Assert.Null(route?.SubscriptionId);
+        Assert.Equal("http://127.0.0.1:8765/", route?.BaseUrl.AbsoluteUri);
+        await using var db = new VolleyDraftDbContext(options);
+        await db.Database.EnsureCreatedAsync(ct);
+        db.Users.Add(new User { Id = "admin", Email = "converted@example.test" });
+        db.ZaloConnections.Add(new ZaloConnection { AdminUserId = "admin", AccountZaloId = "bot" });
+        await db.SaveChangesAsync(ct);
+        var calls = 0;
+        var subscription = "sub_" + new string('a', 64);
+        var subscribed = false;
+        var remote = new DelegateHandler(async request =>
+        {
+            calls++;
+            Assert.Equal("127.0.0.1", request.RequestUri!.Host);
+            Assert.Equal(new string('x', 32), request.Headers.Authorization?.Parameter);
+            if (request.Method == HttpMethod.Post)
+            {
+                var body = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+                Assert.Equal("npc-group", body.GetProperty("channel").GetString());
+                Assert.Equal(System.Text.Json.JsonValueKind.Null, body.GetProperty("subscription_id").ValueKind);
+                Assert.Equal(group.Text, body.GetProperty("text").GetString());
+                if (!subscribed) return new HttpResponseMessage(HttpStatusCode.Conflict);
+                return Json(new {request_id="req_converted",channel="npc-group",subscription_id=subscription});
+            }
+            return Json(new {request_id="req_converted",channel="npc-group",subscription_id=subscription,
+                reply_status="replied",delivery_status="accepted",reply="Group reply"});
+        });
+        var sent = new List<string>();
+        using var provider = new HttpClient(new DelegateHandler(async request =>
+        {
+            var body = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+            sent.Add(body.GetProperty("message").GetString()!);
+            return Json(new {sent=true,mock=false,messageId="receipt-"+sent.Count});
+        })) {BaseAddress=new Uri("http://localhost:3000/")};
+        var relay = new NpcDotRelay(db, config, new ZaloCredentialProtector(config), new Factory(remote),
+            new ZaloBridgeClient(provider), new NpcDotSchema(), new NpcDotWake(), NullLogger<NpcDotRelay>.Instance);
+        Assert.True(await relay.EnqueueAsync(Private with { Text="Private secret text" }, ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.Equal(0,calls);
+        Assert.Contains("NPC hiện phục vụ group", Assert.Single(sent));
+        Assert.True(await relay.EnqueueAsync(group, ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.Contains("không chuyển sang AI khác",sent.Last());
+        subscribed = true;
+        Assert.True(await relay.EnqueueAsync(group with {MessageId="after-subscription"}, ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.Equal(3,calls);
+        Assert.Equal(3,sent.Count);
+        Assert.Equal("Group reply",sent.Last());
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

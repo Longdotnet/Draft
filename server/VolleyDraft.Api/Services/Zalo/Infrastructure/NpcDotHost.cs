@@ -22,6 +22,8 @@ public sealed class NpcDotHost(IConfiguration config, ILogger<NpcDotHost> logger
                         CreateNoWindow = true,
                     }
                 };
+                process.StartInfo.Environment["NPC_DOT_PROFILE"] =
+                    NpcDotRouting.GroupOnly(config) ? "group-inplace" : "personal";
                 if (!process.Start()) throw new InvalidOperationException("NPC process unavailable");
                 try { await process.WaitForExitAsync(stoppingToken); }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -82,6 +84,13 @@ public static class NpcDotHostProxy
         var requestPath = context.Request.Path.Value ?? "";
         if (requestPath.StartsWith("/npc-dot/app/", StringComparison.Ordinal))
         {
+            // The converted host accepts application traffic only on loopback.
+            // Existing personal API clients cannot read or inject group requests.
+            if (NpcDotRouting.GroupOnly(config))
+            {
+                context.Response.StatusCode = 404;
+                return;
+            }
             var expected = requestPath == "/npc-dot/app/messages" ? "POST" : "GET";
             if (context.Request.Method != expected)
             {

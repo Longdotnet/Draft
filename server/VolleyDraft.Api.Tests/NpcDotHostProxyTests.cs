@@ -84,6 +84,23 @@ public sealed class NpcDotHostProxyTests
     }
 
     [Fact]
+    public async Task Converted_group_host_does_not_expose_old_application_api()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>
+        {
+            ["NpcDot:HostEnabled"]="true",
+            ["NPC_DOT_PUBLIC_ORIGIN"]="https://draft.example"
+        }).Build();
+        var context = new DefaultHttpContext();
+        context.Request.Path = "/npc-dot/app/subscriptions";
+        context.Request.Method = "GET";
+        context.Request.Headers["Authorization"]="Bearer old-app-client";
+        await NpcDotHostProxy.ForwardAsync(context, config,
+            new Factory(new Handler(_=>throw new Exception("must not proxy old app client"))));
+        Assert.Equal(404,context.Response.StatusCode);
+    }
+
+    [Fact]
     public async Task Disabled_host_and_non_mcp_application_routes_are_not_forwarded()
     {
         var context = new DefaultHttpContext();

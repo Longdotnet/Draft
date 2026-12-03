@@ -7,21 +7,35 @@ namespace VolleyDraft.Api.Services;
 public sealed record NpcDotEvent(string Scope, string AccountId, string ThreadId, string SenderId,
     string MessageId, string Text, string? ImageUrl = null, bool AdminCommand = false);
 
-public sealed record NpcDotRoute(Uri BaseUrl, string ApiKey, string Channel, string SubscriptionId)
+public sealed record NpcDotRoute(Uri BaseUrl, string ApiKey, string Channel, string? SubscriptionId)
 {
-    public string Fingerprint => NpcDotRouting.Hash(BaseUrl.AbsoluteUri, Channel, SubscriptionId);
+    public string Fingerprint => NpcDotRouting.Hash(BaseUrl.AbsoluteUri, Channel, SubscriptionId ?? "auto-single");
 }
 
 public static class NpcDotRouting
 {
     public static bool Enabled(IConfiguration configuration) => configuration.GetValue("NpcDot:Enabled", false);
-    public static bool DynamicAccess(IConfiguration configuration) => configuration.GetValue("NpcDot:DynamicAccess", true);
+    // The existing embedded production host is repurposed, not shared with
+    // the personal AI lane. Explicit false is the legacy rollback switch.
+    public static bool GroupOnly(IConfiguration configuration) =>
+        configuration.GetValue("NpcDot:GroupOnly", configuration.GetValue("NpcDot:HostEnabled", false));
+    public static bool DynamicAccess(IConfiguration configuration) =>
+        GroupOnly(configuration) || configuration.GetValue("NpcDot:DynamicAccess", true);
     public static bool StrictGroup(IConfiguration configuration) =>
-        DynamicAccess(configuration) && configuration.GetValue("NpcDot:StrictGroup", true);
+        GroupOnly(configuration) || (DynamicAccess(configuration) && configuration.GetValue("NpcDot:StrictGroup", true));
     public static bool GroupPilotEnabled(IConfiguration configuration) =>
         DynamicAccess(configuration) && configuration.GetValue("NpcDot:GroupPilotEnabled", true);
     public const string LocalGroupChannel = "npc-group-local";
     public static NpcDotRoute LocalGroupRoute => new(new Uri("http://127.0.0.1/"), "", LocalGroupChannel, "local");
+    public const string LocalPrivateChannel = "npc-private-local";
+    public static NpcDotRoute LocalPrivateRoute => new(new Uri("http://127.0.0.1/"), "", LocalPrivateChannel, "local");
+    public static NpcDotRoute? EmbeddedGroupRoute(IConfiguration configuration)
+    {
+        var key = configuration["NPC_DOT_API_KEY"];
+        return GroupOnly(configuration) && configuration.GetValue("NpcDot:HostEnabled", false) &&
+            !string.IsNullOrWhiteSpace(key) && key.Length >= 32
+            ? new(new Uri("http://127.0.0.1:8765/"), key, "npc-group", null) : null;
+    }
     public static bool IsOwner(IConfiguration configuration, string accountId, string senderId) =>
         ValidId(senderId) && accountId == configuration["NpcDot:AccountId"] &&
         senderId == configuration["NpcDot:OwnerId"] && senderId != accountId;
@@ -36,7 +50,7 @@ public static class NpcDotRouting
         {
             var owner = configuration["NpcDot:OwnerId"];
             return ValidId(owner) && incoming.SenderId == owner && incoming.ThreadId == owner
-                ? ReadRoute(configuration, "Personal", "npc-personal") : null;
+                ? GroupOnly(configuration) ? LocalPrivateRoute : ReadRoute(configuration, "Personal", "npc-personal") : null;
         }
         if (incoming.Scope != "group") return null;
         if (DynamicAccess(configuration))
@@ -52,6 +66,7 @@ public static class NpcDotRouting
             incoming.AdminCommand && IsOwner(configuration, incoming.AccountId, incoming.SenderId) && NpcDotAccess.IsCommand(incoming.Text)))
             return LocalGroupRoute;
         if (incoming.AdminCommand) return null;
+        if (GroupOnly(configuration)) return EmbeddedGroupRoute(configuration) ?? LocalGroupRoute;
         if (!configuration.GetValue("NpcDot:GroupEnabled", false)) return StrictGroup(configuration) ? LocalGroupRoute : null;
         var personal = ReadRoute(configuration, "Personal", "npc-personal");
         var group = ReadRoute(configuration, "Group", "npc-group");

@@ -13,28 +13,37 @@ from .config import Settings
 from .postgres_state import PostgresState
 
 
-def main():
+def runtime_config():
     # Secrets enter from service environment, never command arguments or git.
-    group = os.environ.get("NPC_DOT_PROFILE", "personal") == "group"
-    if os.environ.get("NPC_DOT_PROFILE", "personal") not in {"personal", "group"}:
+    profile = os.environ.get("NPC_DOT_PROFILE", "personal")
+    group = profile in {"group", "group-inplace"}
+    standalone = profile == "group"
+    if profile not in {"personal", "group", "group-inplace"}:
         raise ValueError("Unknown NPC Dot profile")
-    prefix = "NPC_GROUP_DOT_" if group else "NPC_DOT_"
+    prefix = "NPC_GROUP_DOT_" if standalone else "NPC_DOT_"
     settings = Settings(
         public_base_url=os.environ[prefix + "PUBLIC_ORIGIN"],
         redirect_uri=os.environ.get(prefix + "REDIRECT_URI") or None,
-        client_id="npc-group-bridge" if group else "dots-bridge",
-        owner_user_id="group-owner" if group else "owner",
+        client_id="npc-group-bridge" if standalone else "dots-bridge",
+        owner_user_id="group-owner" if standalone else "owner",
         owner_key=os.environ[prefix + "OWNER_KEY"],
         api_key=os.environ[prefix + "API_KEY"],
         storage_key=os.environ[prefix + "STORAGE_KEY"],
         db_path=Path("/tmp/npc-dot-state/unused.sqlite3"),
-        host="0.0.0.0" if group else "127.0.0.1",
-        port=int(os.environ.get("PORT", "8765")) if group else 8765,
+        host="0.0.0.0" if standalone else "127.0.0.1",
+        port=int(os.environ.get("PORT", "8765")) if standalone else 8765,
         allow_indefinite_subscriptions=True,
         worker_interval_seconds=5.0,
         group_only=group,
     )
-    state = PostgresState(os.environ[prefix + "POSTGRES_DSN"], "npc-group-v1" if group else "npc-personal-v1", settings.storage_key)
+    namespace = {"personal": "npc-personal-v1", "group": "npc-group-v1",
+                 "group-inplace": "npc-group-inplace-v1"}[profile]
+    return settings, namespace, os.environ[prefix + "POSTGRES_DSN"]
+
+
+def main():
+    settings, namespace, dsn = runtime_config()
+    state = PostgresState(dsn, namespace, settings.storage_key)
     try:
         app = create_app(settings, state=state)
         logging.getLogger("dots_bridge.bridge").setLevel(logging.INFO)

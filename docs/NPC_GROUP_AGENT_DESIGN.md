@@ -1,5 +1,41 @@
 # NPC Group Agent — Dot-First / Strict Dot
 
+## Current deployment decision: convert the existing Dot in place
+
+The owner chose to replace the personal AI role with group-only service.
+No new Render service, public origin or connector registration is required.
+The existing Draft host starts profile `group-inplace` at loopback port 8765
+by default when NpcDot:HostEnabled is true. The existing environment
+credentials and OAuth client/callback are reused inside that host, but the
+OAuth records, messages and subscriptions are initialized in a fresh
+`npc-group-inplace-v1` PostgreSQL state namespace. Old personal state is
+retained offline, not copied or exposed through the converted connector.
+Public /npc-dot/app/* routes are closed in this mode. Private owner DMs
+are handled locally for permissions and a group-only notice; no private AI.
+
+Before reconnecting the existing Dot, the owner must review its private
+conversation context/memory and disconnect personal apps or tools that
+must not be exposed to group participants. Backend namespace isolation
+does not remove ChatGPT-side history or guarantee model-memory isolation.
+Reconnect OAuth on the same /mcp endpoint; old tokens belong to the old
+state and are not migrated. Subscribe to app.message.created with
+channel npc-group. The relay uses the sole active group subscription
+automatically; zero or multiple matching subscriptions fail closed.
+No manual subscription ID, Group BaseUrl, new service or GroupEnabled
+flag is required in embedded GroupOnly mode. Group ACL and Strict mode
+are mandatory in that mode. /health/npc-dot reports profile, groupReady
+and activeGroupSubscriptions without exposing IDs or keys. The first
+authorized owner turn in the intended group binds the group scope.
+Subscription readiness is not proof of live Dot response or Zalo receipt.
+
+Rollback of the conversion requires explicit NpcDot__GroupOnly=false and
+redeployment of both coordinated routing and host profile; do not restore
+personal delivery while the group-only Dot is still subscribed or has
+group context. Old personal state is preserved for a separately reviewed
+rollback, not automatically deleted. Standalone group runtime instructions
+below describe the optional older deployment alternative, not the current
+production plan.
+
 ## Architecture and ownership
 
 One message, one owner, one final response. The NPC reasoning path uses the

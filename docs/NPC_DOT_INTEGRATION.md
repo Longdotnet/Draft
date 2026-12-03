@@ -185,6 +185,15 @@ always-on deployment. The POC is under C:\Project\dots-bridge-poc; it retains
 its actual subscription and uses its existing temporary HTTPS tunnel.
 ## Dynamic group access pilot
 
+**Current production direction:** replace the existing personal AI role with
+embedded Group-only mode, without creating a second service. See the current
+deployment decision in NPC_GROUP_AGENT_DESIGN.md. With HostEnabled=true,
+GroupOnly defaults to true; explicit false retains the earlier legacy mode.
+The existing /mcp URL is unchanged. OAuth must reconnect to fresh group state
+and subscribe to npc-group after the owner reviews/removes private Dot context
+and apps. Personal messages no longer reach an AI. The old separate group
+environment instructions above apply only to the legacy two-runtime design.
+
 - The configured owner UID is the only Super Admin. Native Zalo mentions identify
   recipients of group commands such as `NPC ơi, cấp quyền cho @Pin`,
   `NPC ơi, cấp quyền admin cho @Pin` and `NPC ơi, thu hồi quyền @Pin`.

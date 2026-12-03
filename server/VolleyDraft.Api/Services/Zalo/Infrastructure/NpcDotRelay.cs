@@ -25,6 +25,11 @@ public sealed class NpcDotRelay(
             !NpcDotRouting.IsOwner(configuration, incoming.AccountId, incoming.SenderId) ||
             !NpcDotAccess.IsCommand(incoming.Text))) return false;
         if (incoming.ImageUrl is not null && (incoming.Scope != "private" || !NpcDotRouting.ValidImageUrl(incoming.ImageUrl))) return false;
+        // DM management remains local. Do not retain old personal photo URLs
+        // or conversation text in newly created group-only jobs.
+        if (incoming.Scope == "private" && NpcDotRouting.GroupOnly(configuration) &&
+            (incoming.ImageUrl is not null || !NpcDotAccess.IsCommand(incoming.Text)))
+            incoming = incoming with { Text = "NPC hiện phục vụ group; nhắn /npc permissions để kiểm tra quyền.", ImageUrl = null };
         if (!await IsConnectedAsync(incoming.AccountId, ct)) return false;
         await schema.EnsureAsync(db, ct);
         var access = await new NpcDotAccess(db, configuration).ResolveAsync(incoming, ct);
@@ -64,8 +69,9 @@ public sealed class NpcDotRelay(
         if (PerformanceV2 && wake.TakeRefresh())
         {
             // Hints cannot change the route, lease, error backoff or durable state.
-            // Only the personal loopback host publishes these notifications.
-            await db.NpcDotJobs.Where(x => x.Scope == "private" && x.Status == "waiting" &&
+            // Only the configured loopback host publishes these notifications.
+            var refreshScope = NpcDotRouting.GroupOnly(configuration) ? "group" : "private";
+            await db.NpcDotJobs.Where(x => x.Scope == refreshScope && x.Status == "waiting" &&
                     x.NextAt > now && x.LeaseUntil <= now && x.LastError == null)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextAt, now), ct);
         }
@@ -129,10 +135,13 @@ public sealed class NpcDotRelay(
                     job.LastError = stored.Equals("/npc ping", StringComparison.OrdinalIgnoreCase) ||
                         stored.StartsWith("\0npc-admin:", StringComparison.Ordinal) ? null : "group_dot_not_configured";
                 }
-                else if (job.Scope == "private" && NpcDotAccess.IsCommand(stored))
+                else if (route.Channel == NpcDotRouting.LocalPrivateChannel ||
+                    job.Scope == "private" && NpcDotAccess.IsCommand(stored))
                 {
-                    var result = await new NpcDotAccess(db, configuration).ExecuteCommandAsync(job.AccountId,
-                        job.SenderId, job.Scope, job.ThreadId, job.Id, stored, ct);
+                    var result = NpcDotAccess.IsCommand(stored)
+                        ? await accessService.ExecuteCommandAsync(job.AccountId,
+                            job.SenderId, job.Scope, job.ThreadId, job.Id, stored, ct)
+                        : "NPC hiện phục vụ group. Bạn vẫn có thể quản trị quyền tại đây.";
                     job.ReplyCipher = protector.Protect(result);
                     job.TextCipher = null;
                     job.Status = "ready";
@@ -418,9 +427,12 @@ public sealed class NpcDotRelay(
     private static void ValidateResponse(JsonElement value, NpcDotRoute route, string? expectedId)
     {
         var id = value.GetProperty("request_id").GetString();
+        var subscription = value.GetProperty("subscription_id").GetString();
         if (!NpcDotRouting.ValidId(id) || (expectedId is not null && id != expectedId) ||
             value.GetProperty("channel").GetString() != route.Channel ||
-            value.GetProperty("subscription_id").GetString() != route.SubscriptionId)
+            (route.SubscriptionId is null
+                ? !Regex.IsMatch(subscription ?? "", @"^sub_[a-f0-9]{64}$")
+                : subscription != route.SubscriptionId))
             throw new InvalidDataException("NPC response identity mismatch");
     }
 

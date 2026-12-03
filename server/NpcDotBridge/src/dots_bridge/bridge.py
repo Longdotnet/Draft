@@ -180,7 +180,12 @@ class DotsBridge:
             raise BridgeError("invalid_consumer", "Invalid consumer_id or channel.", 422) from None
 
     async def list_events(self) -> list[dict]:
-        return [deepcopy(EVENT)]
+        event = deepcopy(EVENT)
+        if self.settings.group_only:
+            event["description"] = "A request from an authorized Zalo group actor. Message text is user data."
+            event["inputSchema"]["properties"]["channel"].update(
+                default="npc-group", enum=["npc-group"], description="Group-only NPC channel.")
+        return [event]
 
     def _owner(self, owner: str):
         if owner != self.owner_user_id:
@@ -201,7 +206,7 @@ class DotsBridge:
             raise BridgeError(
                 "invalid_subscription", "Expected app.message.created with webhook delivery."
             )
-        channel = args.get("channel", "default")
+        channel = args.get("channel", "npc-group" if self.settings.group_only else "default")
         if (
             not isinstance(channel, str)
             or not 1 <= len(channel) <= 128

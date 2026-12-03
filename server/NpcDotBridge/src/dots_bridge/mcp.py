@@ -247,6 +247,8 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
     )
     async def get_current_user() -> dict[str, str]:
         """Return the connected application owner's ID."""
+        if getattr(getattr(bridge, "settings", None), "group_only", False):
+            return {"user_id": bridge.owner_user_id, "profile": "group-only", "channel": "npc-group"}
         return {"user_id": bridge.owner_user_id}
 
     @mcp.tool(
