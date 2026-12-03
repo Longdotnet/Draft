@@ -136,8 +136,24 @@ function file(data:Buffer,name:string):Attachment{return {data,filename:name as 
 function validMp4(data:Buffer){return data.length>=16&&data.subarray(4,8).toString("ascii")==="ftyp";}
 function providerMediaUrl(v:unknown):v is string{
   if(typeof v!=="string"||v.length>4096)return false;
+  // These download CDN domains are used by Zalo as well as zdn.vn/zadn.vn.
+  // This check applies only to provider upload receipts, never model media input.
   try{const u=new URL(v);return u.protocol==="https:"&&!u.username&&!u.password&&!u.port&&
-    /(^|\.)(zdn\.vn|zadn\.vn|zalo\.me)$/u.test(u.hostname);}catch{return false;}
+    /(^|\.)(zdn\.vn|zadn\.vn|zalo\.me|dlmd\.me|dlfl\.me)$/u.test(u.hostname);}catch{return false;}
+}
+function logMediaUploadRejection(operation:string,stage:string,v:unknown){
+  let kind="missing",domain:string|undefined;
+  if(typeof v==="string"&&v.length){
+    kind="invalid_url";
+    try{
+      const u=new URL(v);
+      // Never log the URL, its credentials, path, query, or file identifiers.
+      const suffix=u.hostname.split(".").slice(-2).join(".");
+      if(/^[a-z-]{1,40}\.[a-z]{2,12}$/u.test(suffix))domain=suffix;
+      kind=u.protocol!=="https:"?"non_https":u.username||u.password||u.port?"invalid_authority":"host_or_length_rejected";
+    }catch{}
+  }
+  console.warn("[NPC] media upload receipt rejected",{operation,stage,kind,domain});
 }
 export function validateFileInput(a:Record<string,unknown>):Attachment|null{
   if(!keys(a,["filename","text","base64","caption"])||!str(a.filename,100)||
@@ -281,13 +297,15 @@ export async function executeNpcActionWithApi(api:NpcActionApi,request:NpcAction
     if(video){try{thumb=await loadNpcDotImage(a.thumbnail as string);}catch{return reject("video_thumbnail_unavailable_or_invalid");}}
     return runMutation(async()=>{
       const uploaded=await api.uploadAttachment(file(bytes,video?"npc-video.mp4":"npc-voice.m4a"),groupId,1);
-      const source=uploaded.find(r=>r.fileType===(video?"video":"others"))?.fileUrl;
-      if(!providerMediaUrl(source))return reject("provider_upload_url_unavailable");
+      const candidates=uploaded.filter(r=>r.fileType===(video?"video":"others"));
+      const source=candidates.map(r=>r.fileUrl).find(providerMediaUrl);
+      if(!source){logMediaUploadRejection(action,"source",candidates.find(r=>r.fileUrl)?.fileUrl);return reject("provider_upload_url_unavailable");}
       if(!video)return receipt((await api.sendVoice({voiceUrl:source},groupId,1)).msgId);
       const thumbnails=await api.uploadAttachment(thumb!,groupId,1);
-      const preview=thumbnails.find(r=>r.fileType==="image");
-      const thumbnail=preview?.normalUrl??preview?.thumbUrl;
-      if(!providerMediaUrl(thumbnail))return reject("provider_thumbnail_unavailable");
+      const previews=thumbnails.filter(r=>r.fileType==="image");
+      const urls=previews.flatMap(r=>[r.normalUrl,r.thumbUrl]);
+      const thumbnail=urls.find(providerMediaUrl);
+      if(!thumbnail){logMediaUploadRejection(action,"thumbnail",urls.find(Boolean));return reject("provider_thumbnail_unavailable");}
       return receipt((await api.sendVideo({msg:a.caption as string|undefined,videoUrl:source,thumbnailUrl:thumbnail,
         duration:a.duration_ms as number,width:a.width as number,height:a.height as number},groupId,1)).msgId);
     });
