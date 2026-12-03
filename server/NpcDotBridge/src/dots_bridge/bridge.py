@@ -460,7 +460,11 @@ class DotsBridge:
         else:
             row = await self.store.insert_message(values)
         result = self._check_idempotency(row, fingerprint)
-        self._wake.set()
+        # Publish a new generation; every worker waiting on the previous one
+        # is notified, and a later worker cannot clear another worker's signal.
+        pending = self._wake
+        self._wake = asyncio.Event()
+        pending.set()
         return result
 
     @staticmethod
@@ -725,13 +729,14 @@ class DotsBridge:
 
     async def _run_worker(self):
         count = self.settings.group_delivery_workers if self.settings.group_only else 1
+        logger.info("NPC delivery workers=%d group_only=%s", count, self.settings.group_only)
         async with asyncio.TaskGroup() as workers:
             for i in range(count):
                 workers.create_task(self._delivery_loop(), name=f"dots-delivery-{i}")
 
     async def _delivery_loop(self):
         while True:
-            self._wake.clear()
+            pending = self._wake
             try:
                 if await self.process_next():
                     continue
@@ -743,6 +748,6 @@ class DotsBridge:
                 # Avoid logging exception text, which may contain callback URLs.
                 logger.error("Unexpected delivery worker error: %s", type(exc).__name__)
             try:
-                await asyncio.wait_for(self._wake.wait(), self.settings.worker_interval_seconds)
+                await asyncio.wait_for(pending.wait(), self.settings.worker_interval_seconds)
             except TimeoutError:
                 pass

@@ -4,6 +4,8 @@ using System.Net.Http.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging.Abstractions;
 using VolleyDraft.Api.Data;
 using VolleyDraft.Api.Models;
@@ -563,6 +565,114 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         Array.Sort(baseline);
         Array.Sort(candidate);
         output.WriteLine($"NPC ACL microbenchmark (SQLite memory, 50 warmups, {samples} paired samples): static mean={baseline.Average():F4}ms p50={baseline[499]:F4}ms p95={baseline[949]:F4}ms; dynamic mean={candidate.Average():F4}ms p50={candidate[499]:F4}ms p95={candidate[949]:F4}ms");
+    }
+
+    [Theory]
+    [InlineData(5, 1)]
+    [InlineData(5, 4)]
+    [InlineData(10, 1)]
+    [InlineData(10, 4)]
+    [InlineData(20, 1)]
+    [InlineData(20, 4)]
+    public async Task Concurrent_group_relay_benchmark(int actors, int workers)
+    {
+        var folder = Directory.CreateTempSubdirectory("npc-relay-");
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            var ct = timeout.Token;
+            var options = new DbContextOptionsBuilder<VolleyDraftDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(folder.FullName, "relay.db")};Pooling=False").Options;
+            var values = Settings();
+            values["NpcDot:HostEnabled"] = "true";
+            values["NPC_DOT_API_KEY"] = new string('x', 32);
+            values["NpcDot:RelayWorkers"] = workers.ToString();
+            var config = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+            var schema = new NpcDotSchema();
+            var wake = new NpcDotWake();
+            var protector = new ZaloCredentialProtector(config);
+            var submitted = new ConcurrentDictionary<string, string>();
+            var delivered = new ConcurrentDictionary<string, double>();
+            var duplicate = 0;
+            var active = 0;
+            var peak = 0;
+            var clock = new Stopwatch();
+            var subscription = "sub_" + new string('a', 64);
+            using var remote = new DelegateHandler(async request =>
+            {
+                if (request.Method == HttpMethod.Post)
+                {
+                    var body = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+                    var actor = body.GetProperty("text").GetString()!;
+                    var scope = body.GetProperty("metadata").GetProperty("actor_scope").GetString();
+                    Assert.Equal(NpcDotRouting.Hash("bot", "allowed", actor), scope);
+                    var id = "req_" + actor;
+                    if (!submitted.TryAdd(id, actor)) Interlocked.Increment(ref duplicate);
+                    var concurrent = Interlocked.Increment(ref active);
+                    int previous;
+                    do { previous = Volatile.Read(ref peak); }
+                    while (concurrent > previous && Interlocked.CompareExchange(ref peak, concurrent, previous) != previous);
+                    await Task.Delay(100, ct);
+                    Interlocked.Decrement(ref active);
+                    return Json(new {request_id=id, channel="npc-group", subscription_id=subscription});
+                }
+                var req = request.RequestUri!.Segments.Last();
+                await Task.Delay(25, ct);
+                return Json(new {request_id=req, channel="npc-group", subscription_id=subscription,
+                    reply_status="replied",delivery_status="accepted",reply=submitted[req]});
+            });
+            using var provider = new HttpClient(new DelegateHandler(async request =>
+            {
+                var body = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+                Assert.Equal("allowed", body.GetProperty("groupId").GetString());
+                var actor = body.GetProperty("message").GetString()!;
+                await Task.Delay(10, ct);
+                if (!delivered.TryAdd(actor, clock.Elapsed.TotalMilliseconds)) Interlocked.Increment(ref duplicate);
+                return Json(new {sent=true,mock=false,messageId="receipt-"+actor});
+            })) {BaseAddress=new Uri("http://localhost:3000/")};
+            NpcDotRelay Relay(VolleyDraftDbContext db) => new(db, config, protector, new Factory(remote),
+                new ZaloBridgeClient(provider), schema, wake, NullLogger<NpcDotRelay>.Instance);
+            await using (var db = new VolleyDraftDbContext(options))
+            {
+                await db.Database.EnsureCreatedAsync(ct);
+                db.Users.Add(new User {Id="admin", Email="relay@example.test"});
+                db.ZaloConnections.Add(new ZaloConnection {AdminUserId="admin",AccountZaloId="bot"});
+                await db.SaveChangesAsync(ct);
+                await schema.EnsureAsync(db, ct);
+                for (var i=0; i<actors; i++)
+                {
+                    var actor = (100000+i).ToString();
+                    await new NpcDotAccess(db, config).ExecuteCommandAsync("bot","owner","private","owner", "grant-"+actor, "/npc grant "+actor+" member",ct);
+                    Assert.True(await Relay(db).EnqueueAsync(Group with {SenderId=actor,MessageId="msg-"+actor,Text=actor},ct));
+                }
+            }
+            var services = new ServiceCollection();
+            services.AddScoped(_ => new VolleyDraftDbContext(options));
+            services.AddScoped(sp => Relay(sp.GetRequiredService<VolleyDraftDbContext>()));
+            await using var root = services.BuildServiceProvider();
+            using var worker = new NpcDotRelayWorker(root.GetRequiredService<IServiceScopeFactory>(),config,wake,NullLogger<NpcDotRelayWorker>.Instance);
+            clock.Start();
+            await worker.StartAsync(ct);
+            try
+            {
+                while (true)
+                {
+                    await using var db = new VolleyDraftDbContext(options);
+                    if (await db.NpcDotJobs.CountAsync(x => x.Status=="done",ct)==actors) break;
+                    await Task.Delay(25,ct);
+                }
+            }
+            finally { await worker.StopAsync(CancellationToken.None); }
+            Assert.Equal(actors,submitted.Count);
+            Assert.Equal(actors,delivered.Count);
+            Assert.Equal(0,duplicate);
+            Assert.Equal(Enumerable.Range(100000,actors).Select(i=>i.ToString()),delivered.Keys.OrderBy(x=>x));
+            Assert.InRange(peak,workers==1?1:2,workers);
+            var samples=delivered.Values.OrderBy(x=>x).ToArray();
+            var median = (samples[(actors-1)/2]+samples[actors/2])/2;
+            output.WriteLine($"NPC RELAY BENCHMARK actors={actors} workers={workers} peak={peak} p50_ms={median:F1} p95_ms={samples[(int)Math.Ceiling(actors*.95)-1]:F1} max_ms={samples[^1]:F1} throughput={actors*1000/samples[^1]:F2} delivered={delivered.Count} duplicates={duplicate}");
+        }
+        finally { folder.Delete(true); }
     }
 
     private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) { Content = JsonContent.Create(value) };

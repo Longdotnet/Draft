@@ -1,4 +1,5 @@
 from cryptography.fernet import Fernet
+import asyncio
 import httpx
 from dots_bridge.cloud_host import runtime_config
 from dots_bridge.app import create_app
@@ -6,6 +7,7 @@ from dots_bridge.bridge import DotsBridge
 from dots_bridge.config import Settings
 from dots_bridge.errors import BridgeError
 import pytest
+from test_bridge import subscription_params
 
 
 def test_conversion_uses_same_origin_and_keys_but_fresh_state(monkeypatch):
@@ -62,3 +64,44 @@ async def test_converted_store_cannot_read_personal_history_and_health_reports_r
             await subscribe(bridge,"npc-group")
             assert (await client.get("/health")).json() == {
                 "status":"ok","profile":"group-only","groupReady":True,"activeGroupSubscriptions":1}
+
+
+async def test_concurrent_workers_cannot_clear_another_workers_enqueue_signal(tmp_path, monkeypatch):
+    import json
+    async def callback(url, body, headers):
+        payload = json.loads(body)
+        return httpx.Response(200, json={"challenge": payload["challenge"]})
+    bridge = DotsBridge(Settings(owner_key="o"*32, api_key="a"*32,
+        storage_key=Fernet.generate_key().decode(), db_path=tmp_path/"wake.db",
+        group_only=True, worker_interval_seconds=5.0), webhook_post=callback)
+    await bridge.subscribe(subscription_params(channel="npc-group"), bridge.owner_user_id)
+    first_entered, release_first, second_entered, first_reentered = (asyncio.Event() for _ in range(4))
+    async def process_next():
+        if asyncio.current_task().get_name() == "first":
+            if first_entered.is_set():
+                first_reentered.set()
+            else:
+                first_entered.set()
+                await release_first.wait()
+        else:
+            second_entered.set()
+        return False
+    monkeypatch.setattr(bridge, "process_next", process_next)
+    first = asyncio.create_task(bridge._delivery_loop(), name="first")
+    second = None
+    try:
+        await asyncio.wait_for(first_entered.wait(), 1)
+        await bridge.send_message("hello", channel="npc-group", metadata={
+            "source":"zalo-group", "group_scope":"a"*64,
+            "actor_role":"super_admin", "actor_scope":"b"*64})
+        second = asyncio.create_task(bridge._delivery_loop(), name="second")
+        await asyncio.wait_for(second_entered.wait(), 1)
+        release_first.set()
+        # The first worker must observe its captured generation, not wait 5s.
+        await asyncio.wait_for(first_reentered.wait(), 1)
+    finally:
+        tasks = [task for task in (first, second) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await bridge.close()

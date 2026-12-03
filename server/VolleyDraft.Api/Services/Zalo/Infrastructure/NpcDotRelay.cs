@@ -75,7 +75,7 @@ public sealed class NpcDotRelay(
         return accepted;
     }
 
-    public async Task<bool> RunOneAsync(CancellationToken ct)
+    public async Task<bool> RunOneAsync(CancellationToken ct, bool remoteOnly = false)
     {
         if (!NpcDotRouting.Enabled(configuration)) return false;
         await schema.EnsureAsync(db, ct);
@@ -89,25 +89,32 @@ public sealed class NpcDotRelay(
                     x.NextAt > now && x.LeaseUntil <= now && x.LastError == null)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextAt, now), ct);
         }
-        // A remote send may have succeeded immediately before a crash. Never blindly
-        // send that part again: provider-level exactly-once is not guaranteed.
-        await db.NpcDotJobs.Where(x => x.Status == "sending" && x.LeaseUntil <= now)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "uncertain")
-                .SetProperty(x => x.LastError, "send_outcome_unknown")
-                .SetProperty(x => x.TextCipher, (string?)null).SetProperty(x => x.ReplyCipher, (string?)null)
-                .SetProperty(x => x.LeaseToken, (string?)null), ct);
-        await db.NpcDotJobs.Where(x => (x.Status == "queued" || x.Status == "waiting" || x.Status == "ready") &&
-            x.ExpiresAt <= now && x.LeaseUntil <= now)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "failed")
-                .SetProperty(x => x.LastError, "request_expired")
-                .SetProperty(x => x.TextCipher, (string?)null).SetProperty(x => x.ReplyCipher, (string?)null), ct);
-        await db.NpcDotJobs.Where(x => (x.Status == "done" || x.Status == "failed" || x.Status == "uncertain") &&
-            x.CreatedAt < now - 7 * 86400).ExecuteDeleteAsync(ct);
+        // The primary worker owns maintenance and all outgoing Zalo sends/local commands.
+        // Auxiliary workers only advance independent group AI submit/read jobs.
+        if (!remoteOnly)
+        {
+            // A remote send may have succeeded immediately before a crash. Never blindly
+            // send that part again: provider-level exactly-once is not guaranteed.
+            await db.NpcDotJobs.Where(x => x.Status == "sending" && x.LeaseUntil <= now)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "uncertain")
+                    .SetProperty(x => x.LastError, "send_outcome_unknown")
+                    .SetProperty(x => x.TextCipher, (string?)null).SetProperty(x => x.ReplyCipher, (string?)null)
+                    .SetProperty(x => x.LeaseToken, (string?)null), ct);
+            await db.NpcDotJobs.Where(x => (x.Status == "queued" || x.Status == "waiting" || x.Status == "ready") &&
+                x.ExpiresAt <= now && x.LeaseUntil <= now)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "failed")
+                    .SetProperty(x => x.LastError, "request_expired")
+                    .SetProperty(x => x.TextCipher, (string?)null).SetProperty(x => x.ReplyCipher, (string?)null), ct);
+            await db.NpcDotJobs.Where(x => (x.Status == "done" || x.Status == "failed" || x.Status == "uncertain") &&
+                x.CreatedAt < now - 7 * 86400).ExecuteDeleteAsync(ct);
+        }
 
-        var job = await db.NpcDotJobs.AsNoTracking()
+        var due = db.NpcDotJobs.AsNoTracking()
             .Where(x => (x.Status == "queued" || x.Status == "waiting" || x.Status == "ready") &&
-                x.NextAt <= now && x.LeaseUntil <= now && x.ExpiresAt > now)
-            .OrderBy(x => x.NextAt).ThenBy(x => x.CreatedAt).FirstOrDefaultAsync(ct);
+                x.NextAt <= now && x.LeaseUntil <= now && x.ExpiresAt > now);
+        if (remoteOnly)
+            due = due.Where(x => x.Scope == "group" && x.Status != "ready" && !x.RouteFingerprint.StartsWith("local:"));
+        var job = await due.OrderBy(x => x.NextAt).ThenBy(x => x.CreatedAt).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
         if (job is null) return false;
         var token = Guid.NewGuid().ToString("n");
         if (await db.NpcDotJobs.Where(x => x.Id == job.Id && x.Status == job.Status && x.LeaseUntil <= now &&
@@ -116,6 +123,7 @@ public sealed class NpcDotRelay(
                 .SetProperty(x => x.LeaseUntil, now + LeaseSeconds), ct) != 1) return true;
         job.LeaseToken = token;
         job.LeaseUntil = now + LeaseSeconds;
+        if (PerformanceV2 && NpcDotRouting.GroupOnly(configuration)) wake.Signal();
 
         try
         {
@@ -369,6 +377,7 @@ public sealed class NpcDotRelay(
                 }
             }
         }
+        if (saved == 1 && remoteOnly && job.Status == "ready") wake.Signal();
         return true;
     }
 
@@ -581,16 +590,25 @@ public sealed class NpcDotRelayWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!NpcDotRouting.Enabled(configuration)) return;
+        var count = NpcDotRouting.GroupOnly(configuration) && configuration.GetValue("NpcDot:PerformanceV2", true)
+            ? Math.Clamp(configuration.GetValue("NpcDot:RelayWorkers", 4), 1, 8) : 1;
+        logger.LogInformation("NPC relay workers={WorkerCount} auxiliaryRemoteOnly={RemoteWorkerCount}", count, count - 1);
+        await Task.WhenAll(Enumerable.Range(0, count).Select(i => RunWorkerAsync(i != 0, stoppingToken)));
+    }
+
+    private async Task RunWorkerAsync(bool remoteOnly, CancellationToken stoppingToken)
+    {
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 await using var scope = scopes.CreateAsyncScope();
-                var worked = await scope.ServiceProvider.GetRequiredService<NpcDotRelay>().RunOneAsync(stoppingToken);
+                var worked = await scope.ServiceProvider.GetRequiredService<NpcDotRelay>().RunOneAsync(stoppingToken, remoteOnly);
                 if (!configuration.GetValue("NpcDot:PerformanceV2", true))
                     await Task.Delay(TimeSpan.FromSeconds(worked ? 1 : 4), stoppingToken);
                 else if (!worked)
-                    await wake.WaitAsync(TimeSpan.FromSeconds(4), stoppingToken);
+                    await (remoteOnly ? wake.WaitRemoteAsync(TimeSpan.FromSeconds(4), stoppingToken)
+                        : wake.WaitAsync(TimeSpan.FromSeconds(4), stoppingToken));
                 else
                     await Task.Yield();
             }

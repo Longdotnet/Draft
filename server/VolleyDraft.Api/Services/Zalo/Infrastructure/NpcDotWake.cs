@@ -8,6 +8,7 @@ namespace VolleyDraft.Api.Services;
 public sealed class NpcDotWake
 {
     private readonly SemaphoreSlim pulse = new(0, 1);
+    private readonly SemaphoreSlim remotePulse = new(0, 1);
     private int refresh;
 
     public void Signal(bool replyChanged = false)
@@ -15,10 +16,13 @@ public sealed class NpcDotWake
         if (replyChanged) Interlocked.Exchange(ref refresh, 1);
         try { pulse.Release(); }
         catch (SemaphoreFullException) { }
+        try { remotePulse.Release(); }
+        catch (SemaphoreFullException) { }
     }
 
     public bool TakeRefresh() => Interlocked.Exchange(ref refresh, 0) != 0;
     public Task<bool> WaitAsync(TimeSpan timeout, CancellationToken ct) => pulse.WaitAsync(timeout, ct);
+    public Task<bool> WaitRemoteAsync(TimeSpan timeout, CancellationToken ct) => remotePulse.WaitAsync(timeout, ct);
 }
 
 // One authenticated long-poll to the local sidecar, never to an arbitrary
