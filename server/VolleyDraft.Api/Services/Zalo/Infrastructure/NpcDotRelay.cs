@@ -34,11 +34,25 @@ public sealed class NpcDotRelay(
         await schema.EnsureAsync(db, ct);
         var access = await new NpcDotAccess(db, configuration).ResolveAsync(incoming, ct);
         if (access is null) return false;
+        string? previousRequestId = null;
+        if (incoming.Continuation)
+        {
+            if (incoming.Scope != "group" || incoming.AdminCommand || incoming.ImageUrl is not null ||
+                access.Route.Channel != "npc-group" || !NpcDotRouting.GroupOnly(configuration) ||
+                !configuration.GetValue("NpcDot:ConversationEnabled", true)) return false;
+            var key = NpcDotRouting.Hash(incoming.AccountId, incoming.ThreadId, incoming.SenderId);
+            previousRequestId = await db.Database.SqlQuery<string>($"""
+                SELECT "RequestId" AS "Value" FROM "NpcDotConversationLeases"
+                WHERE "ScopeKey"={key} AND "RouteFingerprint"={access.Fingerprint} AND "ExpiresAt">{Now}
+                """).SingleOrDefaultAsync(ct);
+            if (previousRequestId is null) return false;
+        }
         var id = NpcDotRouting.Hash(incoming.Scope, incoming.AccountId, incoming.ThreadId, incoming.SenderId, incoming.MessageId);
         var textHash = incoming.AdminCommand ? NpcDotRouting.Hash("admin", incoming.Text) :
             incoming.ImageUrl is null ? NpcDotRouting.Hash(incoming.Text) : NpcDotRouting.Hash(incoming.Text, incoming.ImageUrl);
         // Keep old text jobs readable; new photo jobs store their URL inside the encrypted payload.
         var cipher = protector.Protect(incoming.AdminCommand ? "\0npc-admin:" + incoming.Text :
+            previousRequestId is not null ? "\0npc-follow:" + JsonSerializer.Serialize(new FollowInput(incoming.Text, previousRequestId)) :
             incoming.ImageUrl is null ? incoming.Text :
             "\0npc-photo:" + JsonSerializer.Serialize(new PhotoInput(incoming.Text, incoming.ImageUrl)));
         var now = Now;
@@ -155,18 +169,21 @@ public sealed class NpcDotRelay(
                 {
                 var photo = job.Scope == "private" && stored.StartsWith("\0npc-photo:", StringComparison.Ordinal)
                     ? JsonSerializer.Deserialize<PhotoInput>(stored[11..]) : null;
+                var follow = job.Scope == "group" && stored.StartsWith("\0npc-follow:", StringComparison.Ordinal)
+                    ? JsonSerializer.Deserialize<FollowInput>(stored[12..]) : null;
                 var metadata = new Dictionary<string, string> { ["source"] = job.Scope == "group" ? "zalo-group" : "zalo-private" };
                 if (job.Scope == "group")
                 {
                     metadata["group_scope"] = NpcDotRouting.Hash(job.AccountId, job.ThreadId);
                     metadata["actor_role"] = access!.Role;
                     metadata["actor_scope"] = NpcDotRouting.Hash(job.AccountId, job.ThreadId, job.SenderId);
+                    if (follow is not null) metadata["previous_request_id"] = follow.PreviousRequestId;
                 }
                 if (photo is not null) metadata["image_url"] = photo.ImageUrl;
                 using var request = Request(route, HttpMethod.Post, "api/messages");
                 request.Content = JsonContent.Create(new
                 {
-                    text = photo?.Text ?? stored,
+                    text = follow?.Text ?? photo?.Text ?? stored,
                     channel = route.Channel,
                     subscription_id = route.SubscriptionId,
                     idempotency_key = job.Id,
@@ -324,7 +341,34 @@ public sealed class NpcDotRelay(
                 .SetProperty(x => x.Attempts, job.Attempts).SetProperty(x => x.ReplyPart, job.ReplyPart)
                 .SetProperty(x => x.LastError, job.LastError).SetProperty(x => x.LeaseUntil, 0L)
                 .SetProperty(x => x.LeaseToken, (string?)null), ct);
-        if (saved == 1 && job.Status == "done") Trace(job.Id, job.RequestId, "done");
+        if (saved == 1 && job.Status == "done")
+        {
+            Trace(job.Id, job.RequestId, "done");
+            if (job.Scope == "group" && job.RequestId is not null && job.LastError is null &&
+                job.ReplyPart > 0 && NpcDotRouting.GroupOnly(configuration) &&
+                configuration.GetValue("NpcDot:ConversationEnabled", true))
+            {
+                // The provider has confirmed delivery. Context is only a request
+                // reference, never personal history or new authorization.
+                try
+                {
+                    var scopeKey = NpcDotRouting.Hash(job.AccountId, job.ThreadId, job.SenderId);
+                    var expiry = Now + Math.Clamp(configuration.GetValue("NpcDot:ConversationSeconds", 180), 30, 600);
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        INSERT INTO "NpcDotConversationLeases" ("ScopeKey","RouteFingerprint","RequestId","CreatedAt","ExpiresAt")
+                        VALUES ({scopeKey},{job.RouteFingerprint},{job.RequestId},{job.CreatedAt},{expiry})
+                        ON CONFLICT ("ScopeKey") DO UPDATE SET "RouteFingerprint"=excluded."RouteFingerprint",
+                            "RequestId"=excluded."RequestId", "CreatedAt"=excluded."CreatedAt", "ExpiresAt"=excluded."ExpiresAt"
+                        WHERE "NpcDotConversationLeases"."CreatedAt" < excluded."CreatedAt";
+                        """, ct);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    // A failed lease update must not replay an already delivered reply.
+                    logger.LogWarning("NPC conversation lease could not be recorded");
+                }
+            }
+        }
         return true;
     }
 
@@ -466,6 +510,7 @@ public sealed class NpcDotRelay(
 
     internal sealed record NpcReplyPart(string Text, string? ImageSource = null, string? StickerReaction = null);
     private sealed record PhotoInput(string Text, string ImageUrl);
+    private sealed record FollowInput(string Text, string PreviousRequestId);
 
     internal static string PlanExpressiveReply(string reply, string accountId, string threadId,
         string scope, string jobId, IConfiguration configuration, DateTimeOffset now)
@@ -605,6 +650,10 @@ public sealed class NpcDotSchema
                 CREATE TABLE IF NOT EXISTS "NpcDotPollReceipts" (
                     "JobId" TEXT PRIMARY KEY NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
                     "PayloadHash" TEXT NOT NULL, "Status" TEXT NOT NULL, "PollId" TEXT NULL
+                );
+                CREATE TABLE IF NOT EXISTS "NpcDotConversationLeases" (
+                    "ScopeKey" TEXT PRIMARY KEY NOT NULL, "RouteFingerprint" TEXT NOT NULL,
+                    "RequestId" TEXT NOT NULL, "CreatedAt" BIGINT NOT NULL, "ExpiresAt" BIGINT NOT NULL
                 );
                 """, ct);
             initialized = true;

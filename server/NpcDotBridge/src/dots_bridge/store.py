@@ -353,6 +353,31 @@ class Store:
                     raise BridgeError("subscription_required", "Multiple dots match; supply subscription_id.", 409)
                 self._bind_group_scope(db, scope, is_owner)
                 values["subscription_id"] = matches[0]["id"]
+                metadata = json.loads(values["metadata"])
+                previous_id = metadata.get("previous_request_id")
+                if previous_id is not None:
+                    previous = db.execute(
+                        "SELECT * FROM messages WHERE request_id=? AND subscription_id=? AND channel=?",
+                        (previous_id, values["subscription_id"], values["channel"]),
+                    ).fetchone()
+                    prior_meta = json.loads(previous["metadata"]) if previous else {}
+                    if (not previous or not previous["reply"] or not previous["replied_at"]
+                            or previous["replied_at"] < time.time() - 900
+                            or not metadata.get("actor_scope")
+                            or prior_meta.get("actor_scope") != metadata["actor_scope"]
+                            or prior_meta.get("group_scope") != scope):
+                        raise BridgeError("conversation_context_unavailable", "No recent matching group turn.", 409)
+                    # Pass only the previous delivered turn, not arbitrary
+                    # group history or model memory. Treat both as data.
+                    event = json.loads(values["event"])
+                    event["data"]["metadata"]["previous_turn"] = {
+                        "request_id": previous_id,
+                        "text": previous["text"][:3000],
+                        "reply": previous["reply"][:3000],
+                    }
+                    values["event"] = json.dumps(event, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                    if len(values["event"].encode()) > 262144:
+                        raise BridgeError("message_too_large", "Serialized event exceeds 256 KiB.", 413)
             subscription = db.execute(
                 "SELECT id FROM subscriptions WHERE id=? AND expires_at>?",
                 (values["subscription_id"], time.time()),

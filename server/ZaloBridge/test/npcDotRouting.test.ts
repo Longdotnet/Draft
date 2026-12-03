@@ -141,3 +141,15 @@ test("owner link preview retains URL and text without routing arbitrary attachme
   assert.equal(selectNpcDotEvent({ ...dm, msgType: "chat.link", kind: "group", threadId: "allowed", trackedGroup: true,
     content: { ...content, title: "/dot implicit" } }, config), null);
 });
+
+test("strict follow-up candidate must be checked by backend; never intercept other participants", () => {
+  const strict = { ...config, dynamicAccess: true, strictGroup: true };
+  const group = { ...dm, kind: "group" as const, threadId: "new-group", content: "làm lại coi đc k" };
+  const event = selectNpcDotEvent(group, strict);
+  assert.equal(event?.continuation, true);
+  assert.equal(consumesNpcCandidate(event!, false, strict), false);
+  assert.equal(consumesNpcCandidate(event!, true, strict), true);
+  assert.equal(selectNpcDotEvent({...group,repliesToOther:true},strict),null);
+  assert.equal(selectNpcDotEvent({...group,mentions:[{uid:"123",pos:0,len:2}]},strict),null);
+  assert.equal(selectNpcDotEvent({...group,content:"tiếp tục chơi bóng thôi"}, {...strict,strictGroup:false}),null);
+});

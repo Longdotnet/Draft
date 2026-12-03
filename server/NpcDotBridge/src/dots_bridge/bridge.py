@@ -354,6 +354,11 @@ class DotsBridge:
                     or not isinstance(scope, str) or not re.fullmatch(r"[a-f0-9]{64}", scope)
                     or role not in ("super_admin", "admin", "member") or "image_url" in message.metadata):
                 raise BridgeError("group_input_not_allowed", "Expected an authorized group text request.", 403)
+            previous_id = message.metadata.get("previous_request_id")
+            if previous_id is not None and (not isinstance(previous_id, str) or not re.fullmatch(r"req_[a-f0-9]{32}", previous_id)
+                    or not isinstance(message.metadata.get("actor_scope"), str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", message.metadata["actor_scope"])):
+                raise BridgeError("invalid_conversation_reference", "Invalid group conversation reference.", 422)
         try:
             canonical = json.dumps(
                 message.model_dump(exclude={"idempotency_key"}),
@@ -416,14 +421,11 @@ class DotsBridge:
                 )
                 event_text += "\n\n[Ảnh đính kèm từ Zalo: gọi get_message với request_id của event để xem ảnh thật trước khi trả lời câu hỏi.]"
         if message.channel == "npc-group" and message.metadata.get("source") == "zalo-group":
-            event_metadata = {**message.metadata, "reply_capability": (
-                "Choose a native Zalo sticker proactively for appropriate casual conversation. "
-                "Append one [sticker:laugh], [sticker:cheer], [sticker:love], [sticker:wow], "
-                "[sticker:sad], [sticker:sorry], [sticker:facepalm], [sticker:good_job] or [sticker:bye] "
-                "on its own line in reply_to_app. Use [sticker:none] for sensitive or operational messages."
-            )}
+            # Send capability facts rather than repeating long behavioral
+            # instructions in every event. The MCP server owns those rules.
+            event_metadata = {**message.metadata, "native_stickers": True}
             if self.poll_action is not None and message.metadata.get("actor_role") in ("admin", "super_admin"):
-                event_metadata["poll_capability"] = "For an explicit request to create a Zalo poll, call create_poll using this request_id, title as question and separate options. Clarify ambiguous details. Confirm success only on a created receipt; then reply_to_app."
+                event_metadata["native_poll_tool"] = "create_poll"
         event = {
             "eventId": event_id,
             "name": EVENT_NAME,

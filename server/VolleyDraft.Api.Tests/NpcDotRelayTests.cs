@@ -89,7 +89,9 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
                 var body = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
                 Assert.Equal("npc-group", body.GetProperty("channel").GetString());
                 Assert.Equal(System.Text.Json.JsonValueKind.Null, body.GetProperty("subscription_id").ValueKind);
-                Assert.Equal(group.Text, body.GetProperty("text").GetString());
+                if (body.GetProperty("text").GetString() == "làm lại coi đc k")
+                    Assert.Equal("req_converted", body.GetProperty("metadata").GetProperty("previous_request_id").GetString());
+                else Assert.Equal(group.Text, body.GetProperty("text").GetString());
                 if (!subscribed) return new HttpResponseMessage(HttpStatusCode.Conflict);
                 return Json(new {request_id="req_converted",channel="npc-group",subscription_id=subscription});
             }
@@ -122,6 +124,17 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         Assert.Equal(3,calls);
         Assert.Equal(3,sent.Count);
         Assert.Equal("Group reply",sent.Last());
+        var follow = group with { MessageId="follow-up", Text="làm lại coi đc k", Continuation=true };
+        Assert.False(await relay.EnqueueAsync(follow with { ThreadId="other-group" },ct));
+        Assert.False(await relay.EnqueueAsync(follow with { SenderId="stranger" },ct));
+        Assert.True(await relay.EnqueueAsync(follow,ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.Equal(5,calls);
+        Assert.Equal(4,sent.Count);
+        await db.Database.ExecuteSqlRawAsync("UPDATE \"NpcDotConversationLeases\" SET \"ExpiresAt\"=0",ct);
+        Assert.False(await relay.EnqueueAsync(follow with { MessageId="expired-follow" },ct));
     }
 
     [Theory]

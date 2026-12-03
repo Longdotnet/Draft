@@ -109,6 +109,32 @@ async def subscribe(bridge, **kwargs):
     return await bridge.subscribe(subscription_params(**kwargs), bridge.owner_user_id)
 
 
+async def test_group_followup_context_is_actor_bound(settings, callback):
+    settings.group_only = True
+    bridge = DotsBridge(settings, webhook_post=callback)
+    meta = {"source":"zalo-group","group_scope":"a"*64,"actor_role":"super_admin","actor_scope":"b"*64}
+    try:
+        await subscribe(bridge, channel="npc-group")
+        first = await bridge.send_message("Tạo bình chọn T2", channel="npc-group", metadata=meta)
+        await bridge.process_next()
+        follow = {**meta,"previous_request_id":first["request_id"]}
+        with pytest.raises(BridgeError) as exc:
+            await bridge.send_message("làm lại", channel="npc-group", metadata=follow)
+        assert exc.value.code == "conversation_context_unavailable"
+        await bridge.reply_to_app(first["request_id"],"Chưa tạo được")
+        with pytest.raises(BridgeError) as exc:
+            await bridge.send_message("làm lại", channel="npc-group", metadata={**follow,"actor_scope":"c"*64})
+        assert exc.value.code == "conversation_context_unavailable"
+        second = await bridge.send_message("làm lại", channel="npc-group", metadata=follow)
+        await bridge.process_next()
+        event = callback.events[-1]["payload"]
+        assert "Tạo bình chọn T2" in json.dumps(event,ensure_ascii=False)
+        assert "Chưa tạo được" in json.dumps(event,ensure_ascii=False)
+        assert second["request_id"] != first["request_id"]
+    finally:
+        await bridge.close()
+
+
 async def test_group_only_channel_and_scope_are_fenced_across_restart(settings, callback):
     settings.group_only = True
     bridge = DotsBridge(settings, webhook_post=callback)

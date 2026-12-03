@@ -551,6 +551,7 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
     trackedGroup: listener.groupIds.has(normalizeId(message.threadId)),
     mentionedBot: normalizeMentions(message.data.mentions).some(mention => mention.uid === listener.botId),
     repliesToBot: normalizeMessageQuote(message.data.quote)?.senderId === listener.botId,
+    repliesToOther: !!message.data.quote && normalizeMessageQuote(message.data.quote)?.senderId !== listener.botId,
     mentions: normalizeMentions(message.data.mentions),
   });
   if (dotEvent) {

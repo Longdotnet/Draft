@@ -10,6 +10,7 @@ export type NpcDotEvent = {
   text: string;
   imageUrl?: string;
   adminCommand?: boolean;
+  continuation?: boolean;
 };
 
 export function npcDotSettings(env: NodeJS.ProcessEnv = process.env) {
@@ -31,6 +32,7 @@ type Candidate = {
   kind: "private" | "group" | "other"; trackedGroup: boolean;
   mentionedBot?: boolean;
   repliesToBot?: boolean;
+  repliesToOther?: boolean;
   mentions?: Array<{ uid: string; pos: number; len: number }>;
 };
 
@@ -72,7 +74,13 @@ export function groupAdminCommand(text: string, candidate: Candidate): string | 
 // Strict routing is opt-in per conversation turn, not ambient interception.
 // A rejected NPC request must not fall through into legacy AI.
 export function consumesNpcCandidate(event: NpcDotEvent, accepted: boolean, config = npcDotSettings()): boolean {
-  return accepted || (event.scope === "group" && config.dynamicAccess && config.strictGroup);
+  return accepted || (!event.continuation && event.scope === "group" && config.dynamicAccess && config.strictGroup);
+}
+
+// Only unambiguous follow-up cues are considered without an explicit address.
+// Draft still requires a delivered reply lease for the same actor and group.
+function followUp(text: string): boolean {
+  return /^(?:làm lại|thử lại|làm tiếp|tiếp tục|giải thích thêm|nói rõ hơn|trả lời lại|retry|try again|continue)(?=\s|[,.!?]|$)/iu.test(text.normalize("NFC").trim());
 }
 
 function naturalInvocation(text: string): boolean {
@@ -107,6 +115,7 @@ export function selectNpcDotEvent(
   let text: string;
   let imageUrl: string | undefined;
   let trustedAdminCommand = false;
+  let continuation = false;
   if (candidate.kind === "private") {
     if (!config.ownerId || senderId !== config.ownerId || threadId !== config.ownerId) return null;
     if (typeof content === "string") text = content.trim();
@@ -151,14 +160,18 @@ export function selectNpcDotEvent(
       // forward ambient conversation. A group Dot must be isolated from personal memory.
       const command = (strict ? /^\/(?:dot|npc)\s+([\s\S]+)$/iu : /^\/dot\s+([\s\S]+)$/iu).exec(text);
       if (command?.[1]) text = command[1].trim();
-      else if (!config.dynamicAccess || !(candidate.mentionedBot || (strict && (candidate.repliesToBot || naturalInvocation(text))))) return null;
+      else if (!config.dynamicAccess || !(candidate.mentionedBot || (strict && (candidate.repliesToBot || naturalInvocation(text))))) {
+        if (!strict || candidate.repliesToOther || (candidate.mentions?.length ?? 0) > 0 || !followUp(text)) return null;
+        continuation = true;
+      }
     }
     // Draft checks the sender UID against the live ACL before forwarding to the Dot.
     scope = "group";
   } else return null;
   if (!text || text.length > 16000 || text.includes("\0")) return null;
   return { scope, accountId, threadId, senderId, messageId, text, ...(imageUrl ? { imageUrl } : {}),
-    ...(trustedAdminCommand ? { adminCommand: true } : {}) };
+    ...(trustedAdminCommand ? { adminCommand: true } : {}),
+    ...(continuation ? { continuation: true } : {}) };
 }
 
 export function isNpcPrivateTarget(accountId: string, threadId: string, config = npcDotSettings()): boolean {
