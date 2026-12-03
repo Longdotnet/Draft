@@ -7,7 +7,7 @@ import httpx
 
 from .errors import BridgeError
 
-MAX_PHOTO_BYTES = 5 * 1024 * 1024
+MAX_PHOTO_BYTES = 20 * 1024 * 1024
 
 
 def valid_photo_url(value: object) -> bool:
@@ -26,19 +26,19 @@ async def read_photo(url: str, *, transport=None) -> tuple[bytes, str]:
     if not valid_photo_url(url):
         raise BridgeError("invalid_photo", "Unsupported Zalo photo origin.", 422)
     try:
-        async with asyncio.timeout(20):
-            async with httpx.AsyncClient(transport=transport, timeout=15, follow_redirects=False, trust_env=False) as client:
+        async with asyncio.timeout(35):
+            async with httpx.AsyncClient(transport=transport, timeout=20, follow_redirects=False, trust_env=False) as client:
                 async with client.stream("GET", url, headers={"Accept": "image/png,image/jpeg,image/webp"}) as response:
                     if response.status_code != 200:
                         raise BridgeError("photo_unavailable", "The Zalo photo is unavailable or expired.", 422)
                     mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
                     length = response.headers.get("content-length", "")
                     if mime not in {"image/png", "image/jpeg", "image/webp"} or (length.isdigit() and int(length) > MAX_PHOTO_BYTES):
-                        raise BridgeError("invalid_photo", "Photo format or size is not supported (maximum 5 MiB).", 422)
+                        raise BridgeError("invalid_photo", "Photo format or size is not supported (maximum 20 MiB).", 422)
                     data = bytearray()
                     async for chunk in response.aiter_bytes():
                         if len(data) + len(chunk) > MAX_PHOTO_BYTES:
-                            raise BridgeError("invalid_photo", "Photo exceeds 5 MiB.", 422)
+                            raise BridgeError("invalid_photo", "Photo exceeds 20 MiB.", 422)
                         data.extend(chunk)
     except (httpx.HTTPError, TimeoutError):
         raise BridgeError("photo_unavailable", "Could not download the Zalo photo.", 422) from None

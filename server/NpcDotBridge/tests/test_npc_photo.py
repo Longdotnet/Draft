@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from dots_bridge.errors import BridgeError
-from dots_bridge.npc_photo import read_photo
+from dots_bridge.npc_photo import MAX_PHOTO_BYTES, read_photo
 
 
 URL = "https://photo.talk.zdn.vn/example.png?token=test"
@@ -25,6 +25,22 @@ async def test_zalo_photo_download_retains_bytes_and_rejects_redirects_and_bad_m
     for response in (httpx.Response(302, headers={"Location": "https://127.0.0.1/x"}),
                      httpx.Response(200, content=b"not an image", headers={"Content-Type": "image/png"}),
                      httpx.Response(200, content=PNG, headers={"Content-Type": "text/html"}),
-                     httpx.Response(200, content=PNG, headers={"Content-Type": "image/png", "Content-Length": "5242881"})):
+                     httpx.Response(200, content=PNG, headers={"Content-Type": "image/png", "Content-Length": str(MAX_PHOTO_BYTES+1)})):
         with pytest.raises(BridgeError):
             await read_photo(URL, transport=httpx.MockTransport(lambda _: response))
+
+
+@pytest.mark.asyncio
+async def test_photo_download_twenty_mib_boundary():
+    assert MAX_PHOTO_BYTES == 20 * 1024 * 1024
+    for size in (6 * 1024 * 1024, MAX_PHOTO_BYTES):
+        data = PNG + bytes(size-len(PNG))
+        assert await read_photo(URL, transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=data, headers={"Content-Type": "image/png"}))) == (data, "image/png")
+    class OverLimit(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield PNG
+            yield bytes(MAX_PHOTO_BYTES)
+    with pytest.raises(BridgeError, match="20 MiB"):
+        await read_photo(URL, transport=httpx.MockTransport(lambda _: httpx.Response(
+            200, stream=OverLimit(), headers={"Content-Type": "image/png"})))

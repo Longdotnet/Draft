@@ -3,7 +3,7 @@ import { imageSize } from "image-size";
 // Only established public image origins may be fetched on behalf of a Dot.
 // Do not use the generic configured-image downloader for model-provided URLs.
 const imageHosts = new Set(["upload.wikimedia.org", "images.unsplash.com", "i.imgur.com", "raw.githubusercontent.com", "cdn.openai.com", "images.ctfassets.net"]);
-const maxImageBytes = 5 * 1024 * 1024;
+const maxImageBytes = 20 * 1024 * 1024;
 const inlinePattern = /^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/;
 const gifHosts = new Set(["media.giphy.com", "media0.giphy.com", "media1.giphy.com", "media2.giphy.com", "media3.giphy.com", "media4.giphy.com", "media.tenor.com"]);
 
@@ -25,7 +25,7 @@ export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fe
       throw new Error("NPC image origin not allowed");
     if (url.hostname === "images.ctfassets.net" && !url.pathname.startsWith("/kftzwdyauwt9/"))
       throw new Error("NPC image origin not allowed");
-    const response = await fetcher(url, { redirect: "error", signal: AbortSignal.timeout(15000) });
+    const response = await fetcher(url, { redirect: "error", signal: AbortSignal.timeout(30000) });
     contentType = ((response.headers.get("content-type") ?? "").split(";")[0] ?? "").trim().toLowerCase();
     const allowedTypes = allowGif ? ["image/png", "image/jpeg", "image/webp", "image/gif"] : ["image/png", "image/jpeg", "image/webp"];
     if (!response.ok || !response.body || !allowedTypes.includes(contentType) ||

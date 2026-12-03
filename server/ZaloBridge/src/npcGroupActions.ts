@@ -110,12 +110,12 @@ async function bytesFrom(args:Record<string,unknown>,mime:string):Promise<Buffer
   const url=new URL(source);
   if(url.protocol!=="https:"||url.username||url.password||url.port||!mediaHosts.has(url.hostname)||
     url.hostname==="images.ctfassets.net"&&!url.pathname.startsWith("/kftzwdyauwt9/"))throw new Error("media_source_invalid");
-  const r=await fetch(url,{redirect:"error",signal:AbortSignal.timeout(15000)});
+  const r=await fetch(url,{redirect:"error",signal:AbortSignal.timeout(30000)});
   if(!r.ok||!r.body||r.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase()!==mime||
-    Number(r.headers.get("content-length"))>5*1024*1024){await r.body?.cancel();throw new Error("media_download_invalid");}
+    Number(r.headers.get("content-length"))>20*1024*1024){await r.body?.cancel();throw new Error("media_download_invalid");}
   const reader=r.body.getReader(),chunks:Buffer[]=[];let n=0;
   try{for(;;){const {done,value}=await reader.read();if(done)break;n+=value.byteLength;
-    if(n>5*1024*1024)throw new Error("media_download_invalid");chunks.push(Buffer.from(value));}}
+    if(n>20*1024*1024)throw new Error("media_download_invalid");chunks.push(Buffer.from(value));}}
   finally{await reader.cancel();reader.releaseLock();}
   if(!n)throw new Error("media_download_invalid");return Buffer.concat(chunks,n);
 }

@@ -560,6 +560,7 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
     mentionedBot: normalizeMentions(message.data.mentions).some(mention => mention.uid === listener.botId),
     repliesToBot: normalizeMessageQuote(message.data.quote)?.senderId === listener.botId,
     repliesToOther: !!message.data.quote && normalizeMessageQuote(message.data.quote)?.senderId !== listener.botId,
+    quote: message.data.quote,
     mentions: normalizeMentions(message.data.mentions),
   });
   if (dotEvent) {

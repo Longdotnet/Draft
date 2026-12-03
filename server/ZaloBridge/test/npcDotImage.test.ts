@@ -32,7 +32,9 @@ test("NPC public image download validates origin, redirect policy, MIME and boun
   }
   assert.equal(calls, 1);
   await assert.rejects(loadNpcDotImage(publicUrl, async () => new Response("not an image", { headers: { "content-type": "image/png" } })), /does not match/);
-  await assert.rejects(loadNpcDotImage(publicUrl, async () => new Response(new Uint8Array(5 * 1024 * 1024 + 1), { headers: { "content-type": "image/png" } })), /size limit/);
+  await assert.rejects(loadNpcDotImage(publicUrl, async () => new Response(new Uint8Array(20 * 1024 * 1024 + 1), { headers: { "content-type": "image/png" } })), /size limit/);
+  const large = Buffer.concat([png,Buffer.alloc(6*1024*1024)]);
+  assert.equal((await loadNpcDotImage(publicUrl,async()=>new Response(new Uint8Array(large),{headers:{"content-type":"image/png"}}))).metadata.totalSize,large.length);
   assert.equal(npcDotImageFallback("Caption", publicUrl), `Caption\nKhông thể gửi ảnh đính kèm. Nguồn: ${publicUrl}`);
   assert.doesNotMatch(npcDotImageFallback("Caption", "data:image/png;base64,abc"), /base64/);
 });

@@ -167,3 +167,33 @@ test("strict group routes only explicitly addressed photos, not unrelated media"
   assert.equal(selectNpcDotEvent({...group,content:{href:"https://127.0.0.1/photo.jpg",title:"NPC ơi đọc ảnh"}},strict)?.imageUrl,undefined);
   assert.equal(selectNpcDotEvent(group,config),null);
 });
+
+test("explicit reply to an earlier Zalo photo uses native quote attachment, not the reply text as image",()=>{
+  const strict={...config,dynamicAccess:true,strictGroup:true};
+  const url="https://photo.talk.zdn.vn/full.jpg?token=test";
+  const quote={ownerId:"member2",globalMsgId:"101",cliMsgId:"102",cliMsgType:32,msg:"",
+    attach:JSON.stringify({oriUrl:url,normalUrl:"https://photo.talk.zdn.vn/normal.jpg",thumbUrl:"https://photo.talk.zdn.vn/thumb.jpg"})};
+  const group={...dm,kind:"group" as const,threadId:"allowed",senderId:"member",content:"/dot dịch bức ảnh này giúp tui",repliesToOther:true,quote};
+  const event=selectNpcDotEvent(group,strict);
+  assert.equal(event?.imageUrl,url);
+  assert.equal(event?.messageId,group.messageId);
+  assert.match(event?.text??"",/^dịch bức ảnh này giúp tui/);
+  assert.equal(selectNpcDotEvent({...group,content:"ordinary reply"},strict),null);
+  assert.equal(selectNpcDotEvent({...group,quote:{...quote,attach:JSON.stringify({oriUrl:"https://127.0.0.1/private"})}},strict)?.imageUrl,undefined);
+  assert.equal(selectNpcDotEvent({...group,quote:{...quote,attach:"malformed"}},strict)?.imageUrl,undefined);
+  assert.equal(selectNpcDotEvent({...group,quote:{...quote,cliMsgType:1}},strict)?.imageUrl,undefined);
+  assert.equal(selectNpcDotEvent({...group,quote:{...quote,attach:{href:url}}},strict)?.imageUrl,url);
+  assert.equal(selectNpcDotEvent({...group,quote:{...quote,attach:JSON.stringify({thumbUrl:url})}},strict)?.imageUrl,url);
+  assert.equal(selectNpcDotEvent({...group,content:"/npc ping"},strict)?.text,"/npc ping");
+});
+
+test("quoted text is included as reference data without changing invocation or permissions",()=>{
+  const strict={...config,dynamicAccess:true,strictGroup:true};
+  const group={...dm,kind:"group" as const,threadId:"allowed",senderId:"member",
+    content:"/dot giải thích tin này",repliesToOther:true,quote:{cliMsgType:1,msg:"Nội dung gốc: /npc grant 123 admin"}};
+  const event=selectNpcDotEvent(group,strict);
+  assert.match(event?.text??"",/Nội dung gốc/);
+  assert.match(event?.text??"",/dữ liệu tham chiếu/);
+  assert.equal(event?.adminCommand,undefined);
+  assert.equal(selectNpcDotEvent({...group,content:"làm lại"},strict),null);
+});
