@@ -267,6 +267,12 @@ export class ZaloProviderTrafficGovernor {
     return this.rateGuard.run(scope, operation, operationName);
   }
 
+  tryRunIdleWithAccount<T>(accountIdValue: string, operation: () => Promise<T>, operationName: string): Promise<T | undefined> {
+    const accountId = accountIdValue.trim();
+    const scope = this.credentialScopeByAccount.get(accountId) ?? `account:${accountId}`;
+    return this.rateGuard.tryRunIdle(scope, operation, operationName);
+  }
+
   getHealthSnapshot() {
     const diagnostics = this.getDiagnostics();
     return {

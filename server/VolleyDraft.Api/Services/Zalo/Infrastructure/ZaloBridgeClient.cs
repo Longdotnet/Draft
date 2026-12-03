@@ -214,6 +214,16 @@ public sealed class ZaloBridgeClient
         SendGroupMessagePartAsync(accountId, groupId, message, [], null, idempotencyKey,
             null, null, null, parentMessageId);
 
+    internal async Task<bool> SendNpcGroupTypingAsync(string accountId,string groupId,string actorId,string messageId,
+        long deadlineUnixSeconds,CancellationToken ct)
+    {
+        using var response=await httpClient.PostAsJsonAsync("v1/npc-group-typing",
+            new {accountId,groupId,actorId,messageId,deadlineUnixSeconds},ct);
+        if(!response.IsSuccessStatusCode)return false;
+        var result=await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken:ct);
+        return result.TryGetProperty("sent",out var sent)&&sent.ValueKind==JsonValueKind.True;
+    }
+
     internal async Task<NpcGroupActionResult> SendNpcQuoteAsync(string accountId,string groupId,string actorId,
         string messageId,string text,long deadlineUnixSeconds,CancellationToken ct)
     {

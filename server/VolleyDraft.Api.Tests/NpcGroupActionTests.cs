@@ -13,6 +13,56 @@ using Xunit;
 namespace VolleyDraft.Api.Tests;
 public sealed class NpcGroupActionTests
 {
+    [Fact]
+    public async Task Typing_only_for_active_authorized_group_turn_and_coalesces_actors()
+    {
+        var ct=CancellationToken.None;
+        await using var connection=new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        await using var db=new VolleyDraftDbContext(new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync(ct);
+        var schema=new NpcDotSchema();await schema.EnsureAsync(db,ct);
+        var config=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
+            ["NpcDot:Enabled"]="true",["NpcDot:HostEnabled"]="true",["NpcDot:AccountId"]="100",
+            ["NpcDot:OwnerId"]="200",["NPC_DOT_API_KEY"]=new string('a',32)
+        }).Build();
+        db.Users.Add(new User{Id="admin",Email="typing@example.test"});
+        db.ZaloConnections.Add(new ZaloConnection{AdminUserId="admin",AccountZaloId="100"});
+        await db.SaveChangesAsync(ct);
+        var access=new NpcDotAccess(db,config);
+        await access.ExecuteCommandAsync("100","200","private","200","grant","/npc grant 300 member",ct);
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        async Task<NpcDotJob> Add(string id,string actor,string status,string messageId,long created)
+        {
+            var route=await access.ResolveAsync(new NpcDotEvent("group","100","500",actor,messageId,"test"),ct);
+            var job=new NpcDotJob{Id=id,Scope="group",AccountId="100",ThreadId="500",SenderId=actor,MessageId=messageId,
+                RequestId="req_"+id.PadLeft(32,'0'),Status=status,RouteFingerprint=route!.Fingerprint,
+                TextFingerprint="test",CreatedAt=created,ExpiresAt=now+180,NextAt=now};
+            db.NpcDotJobs.Add(job);await db.SaveChangesAsync(ct);return job;
+        }
+        var owner=await Add("1","200","waiting","11",now-2);
+        var member=await Add("2","300","waiting","12",now-1);
+        await Add("3","200","queued","13",now);
+        await Add("4","200","ready","14",now);
+        await Add("5","200","waiting","schedule:15",now);
+        await Add("6","200","waiting","16",now-181);
+        int calls=0;
+        using var client=new HttpClient(new Handler(async req=>{
+            calls++;
+            Assert.Equal("/v1/npc-group-typing",req.RequestUri!.AbsolutePath);
+            var body=await req.Content!.ReadFromJsonAsync<JsonElement>(ct);
+            Assert.Equal("500",body.GetProperty("groupId").GetString());
+            Assert.Equal("11",body.GetProperty("messageId").GetString());
+            return new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(new{sent=true})};
+        })){BaseAddress=new Uri("http://localhost:3000/")};
+        var zalo=new ZaloBridgeClient(client);
+        Assert.Equal(1,await NpcDotTypingWorker.PulseAsync(db,schema,zalo,config,ct));
+        owner.Status="done";await db.SaveChangesAsync(ct);
+        await access.ExecuteCommandAsync("100","200","private","200","revoke","/npc revoke 300",ct);
+        Assert.Equal(0,await NpcDotTypingWorker.PulseAsync(db,schema,zalo,config,ct));
+        Assert.Equal(1,calls);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

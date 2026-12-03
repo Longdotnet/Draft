@@ -1,6 +1,7 @@
 import { BridgeHttpError, classifyBridgeError, upstreamRetryAfterSeconds } from "./bridgeErrors.js";
 
 type AccountRateState = {
+  pending: number;
   blockedUntil: number;
   consecutiveRateLimits: number;
   consecutiveTransientFailures: number;
@@ -104,6 +105,7 @@ export class ZaloRateLimitGuard {
     if (!key) return operation();
 
     const state = this.stateFor(key);
+    state.pending++;
     const previous = state.tail;
     let release!: () => void;
     const turn = new Promise<void>((resolve) => {
@@ -218,8 +220,19 @@ export class ZaloRateLimitGuard {
         state.nextAllowedAt = Math.max(state.nextAllowedAt, this.now() + this.minGapMs);
       }
     } finally {
+      state.pending--;
       release();
     }
+  }
+
+  // Ephemeral presence is lower priority than every queued provider operation.
+  // Do not wait for the account queue, pacing or an upstream cooldown.
+  tryRunIdle<T>(scopeKey: string, operation: () => Promise<T>, operationName: string): Promise<T | undefined> {
+    const state = this.stateFor(scopeKey);
+    const now = this.now();
+    if (state.pending > 0 || state.nextAllowedAt > now || state.blockedUntil > now)
+      return Promise.resolve(undefined);
+    return this.run(scopeKey, operation, operationName);
   }
 
   private emit(event: ZaloRateLimitEvent): void {
@@ -235,6 +248,7 @@ export class ZaloRateLimitGuard {
     if (existing) return existing;
 
     const created: AccountRateState = {
+      pending: 0,
       blockedUntil: 0,
       consecutiveRateLimits: 0,
       consecutiveTransientFailures: 0,

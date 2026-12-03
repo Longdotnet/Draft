@@ -52,6 +52,7 @@ import {
   sendNpcPrivateMessage,
   sendNpcRichGroupMessage,
   executeNpcGroupAction,
+  sendNpcGroupTyping,
   sendGroupVideo,
   undoGroupMessage,
   startListener,
@@ -365,6 +366,15 @@ app.post("/v1/npc-group-actions",async(request,response)=>{
   const action=normalizeNpcGroupAction(request.body);
   if(!action){response.status(400).json({error:"Invalid NPC action"});return;}
   response.json(await executeNpcGroupAction(action));
+});
+
+app.post("/v1/npc-group-typing",async(request,response)=>{
+  const {accountId,groupId,actorId,messageId,deadlineUnixSeconds}=request.body??{};
+  if(![accountId,groupId,actorId,messageId].every(v=>typeof v==="string"&&/^[1-9]\d{0,159}$/.test(v))||
+     accountId===actorId||!Number.isSafeInteger(deadlineUnixSeconds)||deadlineUnixSeconds>Date.now()/1000+10){
+    response.status(400).json({error:"Invalid NPC typing pulse"});return;
+  }
+  response.json(await sendNpcGroupTyping(accountId,groupId,actorId,messageId,deadlineUnixSeconds));
 });
 
 app.post("/v1/npc-group-rich-messages", async (request,response)=>{

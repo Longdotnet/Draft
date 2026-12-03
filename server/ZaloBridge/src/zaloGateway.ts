@@ -83,6 +83,7 @@ type BridgeSendResult = {
 };
 
 type MinimalZaloApi = AvatarProfileApi & {
+  sendTypingEvent(threadId: string, type: number): Promise<{status: number}>;
   getOwnId(): string;
   getCookie(): { toJSON(): { cookies?: unknown[] } };
   leaveGroup(groupId: string, silent?: boolean): Promise<unknown>;
@@ -968,6 +969,31 @@ export async function executeNpcGroupAction(request:NpcAction):Promise<NpcAction
         throw new Error("NPC action expired or listener changed");
       return fn();
     },"npc.action."+request.action));
+}
+
+// A typing pulse is not a message and must not consume the normal reply path.
+// The internal caller selects a live, authorized, accepted group job. Original
+// event evidence prevents arbitrary destinations or scheduled turns.
+const npcTypingLast = new Map<string, number>();
+export async function sendNpcGroupTyping(accountId:string,groupId:string,actorId:string,messageId:string,deadlineUnixSeconds:number) {
+  const listener=activeListeners.get(accountId);
+  if(mockMode||!listener?.api||typeof listener.api.sendTypingEvent!=="function"||
+     !npcOriginalMessages.get(accountId,groupId,actorId,messageId))return {sent:false,reason:"unavailable"};
+  const api=listener.api;
+  const key=JSON.stringify([accountId,groupId]);
+  const now=Date.now();
+  if(now>=deadlineUnixSeconds*1000)return {sent:false,reason:"expired"};
+  if((npcTypingLast.get(key)??0)+3000>now)return {sent:false,reason:"coalesced"};
+  for(const [k,v] of npcTypingLast)if(v<now-60000)npcTypingLast.delete(k);
+  npcTypingLast.set(key,now);
+  const result=await zaloProviderTrafficGovernor.tryRunIdleWithAccount(accountId,async()=>{
+    if(activeListeners.get(accountId)!==listener||listener.api!==api||Date.now()>=deadlineUnixSeconds*1000)return false;
+    const receipt=await api.sendTypingEvent(groupId,ThreadType.Group);
+    // The SDK throws on provider error. No message ID exists for typing.
+    console.info("[NPC] native typing provider accepted", {status:receipt?.status??null});
+    return true;
+  },"npc.typing");
+  return {sent:result===true,reason:result===true?undefined:"provider_busy"};
 }
 
 export async function sendNpcRichGroupMessageWithApi(api: Pick<MinimalZaloApi,"sendMessage">, groupId: string,

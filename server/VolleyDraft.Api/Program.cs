@@ -81,6 +81,7 @@ builder.Services.AddScoped<NpcGroupAction>();
 builder.Services.AddScoped<NpcDotSchedule>();
 builder.Services.AddHostedService<NpcDotScheduleWorker>();
 builder.Services.AddHostedService<NpcDotRelayWorker>();
+builder.Services.AddHostedService<NpcDotTypingWorker>();
 builder.Services.AddHostedService<NpcDotChangeWorker>();
 builder.Services.AddHostedService<NpcDotHost>();
 builder.Services.AddHttpClient("NpcDotHost", client => client.Timeout = TimeSpan.FromSeconds(40))
