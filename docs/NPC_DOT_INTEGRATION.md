@@ -179,3 +179,19 @@ consent; the original temporary tunnel registration is not portable.
 The current branch is a development integration, not a production-ready
 always-on deployment. The POC is under C:\Project\dots-bridge-poc; it retains
 its actual subscription and uses its existing temporary HTTPS tunnel.
+## Dynamic group access pilot
+
+- The configured owner UID is the only Super Admin. Native Zalo mentions identify
+  recipients of group commands such as `NPC ơi, cấp quyền cho @Pin`,
+  `NPC ơi, cấp quyền admin cho @Pin` and `NPC ơi, thu hồi quyền @Pin`.
+  Multiple mentions are supported. The owner may ask `NPC ơi, ai đang có quyền?`.
+  No model inference or displayed name authorizes grant mutations.
+- `/npc ping` verifies the live UID grant and replies in the originating group.
+  The local pilot is enabled by default in dynamic mode and does not invoke a Dot.
+  Disable with `NpcDot__GroupPilotEnabled=false` and `NPC_DOT_GROUP_PILOT_ENABLED=false`.
+  Full AI group routing still requires the independent group Dot configuration.
+- Grants persist in the application database. Each grant version fences queued
+  responses; revocation and re-grant do not reactivate older jobs.
+- A final Dot response may contain one standalone `[sticker:cheer]` marker (also
+  laugh, love, wow, sad, sorry, facepalm, good_job, bye). The relay sends a native
+  sticker as a separate fenced part to the original private or group chat.

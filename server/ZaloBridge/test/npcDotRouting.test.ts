@@ -5,6 +5,7 @@ import { isNpcPrivateTarget, npcDotSettings, selectNpcDotEvent } from "../src/np
 const config = npcDotSettings({
   NPC_DOT_ENABLED: "true", NPC_DOT_ACCOUNT_ID: "bot-account",
   NPC_DOT_OWNER_ID: "owner", NPC_DOT_GROUP_ENABLED: "true", NPC_DOT_GROUP_IDS: "allowed",
+  NPC_DOT_DYNAMIC_ACCESS: "false",
 });
 
 test("private owner photo preserves caption and original CDN URL; strangers and groups cannot forward photos", () => {
@@ -48,6 +49,41 @@ test("groups explicitly opt in, scoped to the configured tracked group", () => {
   ]) assert.equal(selectNpcDotEvent({ ...group, ...changes }, config), null);
   assert.equal(selectNpcDotEvent(group, { ...config, groupEnabled: false }), null);
   assert.equal(selectNpcDotEvent(dm, { ...config, enabled: false }), null);
+});
+
+test("dynamic group candidates require an explicit invocation, without a hard-coded group list", () => {
+  const dynamic = { ...config, dynamicAccess: true };
+  const group = { ...dm, kind: "group" as const, threadId: "new-group", senderId: "member",
+    trackedGroup: false, content: "/dot What is the next match?" };
+  assert.equal(selectNpcDotEvent(group, dynamic)?.threadId, "new-group");
+  assert.equal(selectNpcDotEvent({ ...group, content: "ordinary conversation" }, dynamic), null);
+  assert.equal(selectNpcDotEvent({ ...group, content: "@NPC hello", mentionedBot: true }, dynamic)?.text, "@NPC hello");
+  assert.equal(selectNpcDotEvent({ ...group, isSelf: true }, dynamic), null);
+});
+
+test("group pilot routes only explicit ping while full AI group mode is disabled", () => {
+  const pilot = { ...config, dynamicAccess: true, groupEnabled: false };
+  const group = { ...dm, kind: "group" as const, threadId: "new-group", senderId: "member",
+    trackedGroup: false, content: "/npc ping" };
+  assert.equal(selectNpcDotEvent(group, pilot)?.text, "/npc ping");
+  assert.equal(selectNpcDotEvent({ ...group, content: "/dot research" }, pilot), null);
+  assert.equal(selectNpcDotEvent(group, { ...pilot, groupPilotEnabled: false }), null);
+});
+
+test("owner grants and revokes through real Zalo mentions in the current group", () => {
+  const pilot = { ...config, dynamicAccess: true, groupEnabled: false };
+  const group = { ...dm, kind: "group" as const, threadId: "new-group", trackedGroup: false };
+  const content = "NPC ơi, cấp quyền admin cho @Pin @Long";
+  const mentions = [{ uid: "123456", pos: content.indexOf("@Pin"), len: 4 },
+    { uid: "654321", pos: content.indexOf("@Long"), len: 5 }];
+  assert.equal(selectNpcDotEvent({ ...group, content, mentions }, pilot)?.text, "/npc grant 123456,654321 admin");
+  assert.equal(selectNpcDotEvent({ ...group, content }, pilot), null);
+  assert.equal(selectNpcDotEvent({ ...group, content, mentions, senderId: "stranger" }, pilot), null);
+  const revoke = "NPC ơi, thu hồi quyền @Pin";
+  assert.equal(selectNpcDotEvent({ ...group, content: revoke, mentions: [{uid:"123456",pos:revoke.indexOf("@Pin"),len:4}] }, pilot)?.text, "/npc revoke 123456");
+  assert.equal(selectNpcDotEvent({ ...group, content: "NPC ơi, ai đang có quyền?" }, pilot)?.text, "/npc permissions");
+  const spoof = "NPC ơi, cấp quyền cho @Pin";
+  assert.equal(selectNpcDotEvent({ ...group, content: spoof, mentions: [{uid:"0",pos:spoof.indexOf("@Pin"),len:4}] }, pilot)?.text, undefined);
 });
 
 test("owner link preview retains URL and text without routing arbitrary attachments", () => {

@@ -20,11 +20,12 @@ public sealed class NpcDotRelay(
 
     public async Task<bool> EnqueueAsync(NpcDotEvent incoming, CancellationToken ct)
     {
-        var route = NpcDotRouting.Resolve(configuration, incoming);
-        if (route is null || !NpcDotRouting.ValidText(incoming.Text)) return false;
+        if (!NpcDotRouting.ValidText(incoming.Text) || !NpcDotRouting.Enabled(configuration)) return false;
         if (incoming.ImageUrl is not null && (incoming.Scope != "private" || !NpcDotRouting.ValidImageUrl(incoming.ImageUrl))) return false;
         if (!await IsConnectedAsync(incoming.AccountId, ct)) return false;
         await schema.EnsureAsync(db, ct);
+        var access = await new NpcDotAccess(db, configuration).ResolveAsync(incoming, ct);
+        if (access is null) return false;
         var id = NpcDotRouting.Hash(incoming.Scope, incoming.AccountId, incoming.ThreadId, incoming.SenderId, incoming.MessageId);
         var textHash = incoming.ImageUrl is null ? NpcDotRouting.Hash(incoming.Text) : NpcDotRouting.Hash(incoming.Text, incoming.ImageUrl);
         // Keep old text jobs readable; new photo jobs store their URL inside the encrypted payload.
@@ -36,12 +37,12 @@ public sealed class NpcDotRelay(
                 "RouteFingerprint","TextFingerprint","TextCipher","Status","CreatedAt","ExpiresAt",
                 "NextAt","LeaseUntil","Attempts","ReplyPart")
             VALUES ({id},{incoming.Scope},{incoming.AccountId},{incoming.ThreadId},{incoming.SenderId},
-                {incoming.MessageId},{route.Fingerprint},{textHash},{cipher},'queued',{now},{now + 7200},
+                {incoming.MessageId},{access.Fingerprint},{textHash},{cipher},'queued',{now},{now + 7200},
                 {now},0,0,0)
             ON CONFLICT ("Id") DO NOTHING;
             """, ct);
         var accepted = await db.NpcDotJobs.AsNoTracking().AnyAsync(x =>
-            x.Id == id && x.TextFingerprint == textHash && x.RouteFingerprint == route.Fingerprint, ct);
+            x.Id == id && x.TextFingerprint == textHash && x.RouteFingerprint == access.Fingerprint, ct);
         if (accepted && inserted == 1)
         {
             Trace(id, null, "enqueued");
@@ -93,13 +94,46 @@ public sealed class NpcDotRelay(
 
         try
         {
-            var route = NpcDotRouting.Resolve(configuration, new(job.Scope, job.AccountId, job.ThreadId,
-                job.SenderId, job.MessageId, ""));
-            if (route is null || route.Fingerprint != job.RouteFingerprint || !await IsConnectedAsync(job.AccountId, ct))
+            // The local pilot never sends data to either Dot. Its route can be
+            // reconstructed after TextCipher is cleared for final delivery.
+            var localCandidate = job.Scope == "group" && job.RouteFingerprint.StartsWith("local:", StringComparison.Ordinal);
+            var incoming = new NpcDotEvent(job.Scope, job.AccountId, job.ThreadId,
+                job.SenderId, job.MessageId, localCandidate ? "/npc ping" : "");
+            var accessService = new NpcDotAccess(db, configuration);
+            var access = await accessService.ResolveAsync(incoming, ct);
+            var route = access?.Route;
+            if (route is null || access!.Fingerprint != job.RouteFingerprint || !await IsConnectedAsync(job.AccountId, ct))
                 Finish(job, "failed", "route_revoked_or_changed");
             else if (job.Status == "queued")
             {
                 var stored = protector.Unprotect(job.TextCipher!);
+                if (route.Channel == NpcDotRouting.LocalGroupChannel)
+                {
+                    var result = stored.Equals("/npc ping", StringComparison.OrdinalIgnoreCase)
+                        ? "NPC group pilot: OK. Quyền hiện tại: " + access!.Role +
+                          ". Đã xác thực UID và nhóm nhận. Đây là kiểm tra backend; chưa gọi AI nhóm."
+                        : await accessService.ExecuteCommandAsync(job.AccountId, job.SenderId, job.Scope,
+                            job.ThreadId, job.Id, stored, ct);
+                    job.ReplyCipher = protector.Protect(result);
+                    job.TextCipher = null;
+                    job.Status = "ready";
+                    job.NextAt = Now;
+                    job.Attempts = 0;
+                    job.LastError = null;
+                }
+                else if (job.Scope == "private" && NpcDotAccess.IsCommand(stored))
+                {
+                    var result = await new NpcDotAccess(db, configuration).ExecuteCommandAsync(job.AccountId,
+                        job.SenderId, job.Scope, job.ThreadId, job.Id, stored, ct);
+                    job.ReplyCipher = protector.Protect(result);
+                    job.TextCipher = null;
+                    job.Status = "ready";
+                    job.NextAt = Now;
+                    job.Attempts = 0;
+                    job.LastError = null;
+                }
+                else
+                {
                 var photo = job.Scope == "private" && stored.StartsWith("\0npc-photo:", StringComparison.Ordinal)
                     ? JsonSerializer.Deserialize<PhotoInput>(stored[11..]) : null;
                 var metadata = new Dictionary<string, string> { ["source"] = job.Scope == "group" ? "zalo-group" : "zalo-private" };
@@ -129,6 +163,7 @@ public sealed class NpcDotRelay(
                     job.LastError = null;
                     job.NextAt = PerformanceV2 ? Now : Now + 3;
                     Trace(job.Id, job.RequestId, "submitted");
+                }
                 }
             }
             else if (job.Status == "waiting")
@@ -176,7 +211,7 @@ public sealed class NpcDotRelay(
             else
             {
                 var reply = protector.Unprotect(job.ReplyCipher!);
-                var parts = job.Scope == "private" ? SplitPrivateReply(reply) : SplitReply(reply).Select(text => new NpcReplyPart(text)).ToArray();
+                var parts = SplitNpcReply(reply, job.Scope == "private");
                 if (job.ReplyPart >= parts.Count) Finish(job, "done", null);
                 else
                 {
@@ -189,7 +224,17 @@ public sealed class NpcDotRelay(
                     job.Status = "sending";
                     var idempotency = $"npc-dot:{job.Id}:{job.ReplyPart}";
                     var part = parts[job.ReplyPart];
-                    var sent = job.Scope == "private"
+                    BridgeSendMessageResponse sent;
+                    if (part.StickerReaction is not null)
+                    {
+                        var encrypted = await db.ZaloConnections.AsNoTracking()
+                            .Where(x => x.AccountZaloId == job.AccountId && x.Status == ZaloConnectionStatus.Connected)
+                            .OrderByDescending(x => x.UpdatedAt).Select(x => x.EncryptedCredentials).FirstAsync(ct);
+                        using var credentials = JsonDocument.Parse(protector.Unprotect(encrypted));
+                        sent = await zalo.SendNpcStickerAsync(job.Scope, job.AccountId, job.ThreadId,
+                            part.StickerReaction, credentials.RootElement, idempotency, ct);
+                    }
+                    else sent = job.Scope == "private"
                         ? await zalo.SendNpcPrivateMessageAsync(job.AccountId, job.ThreadId, part.Text, idempotency, ct, part.ImageSource)
                         : await zalo.SendNpcGroupMessageAsync(job.AccountId, job.ThreadId, part.Text, idempotency, job.MessageId);
                     if (!sent.Sent || sent.Mock || string.IsNullOrWhiteSpace(sent.MessageId))
@@ -198,6 +243,7 @@ public sealed class NpcDotRelay(
                     {
                         job.ReplyPart++;
                         Trace(job.Id, job.RequestId, "zalo_part_delivered");
+                        if (part.StickerReaction is not null) Trace(job.Id, job.RequestId, "zalo_sticker_delivered");
                         if (part.ImageSource is not null)
                             Trace(job.Id, job.RequestId, sent.ImageDelivered == true ? "zalo_image_delivered" : "zalo_image_fallback_or_unverified");
                         if (job.ReplyPart >= parts.Count) Finish(job, "done", null);
@@ -344,8 +390,21 @@ public sealed class NpcDotRelay(
         job.TextCipher = job.ReplyCipher = null;
     }
 
-    internal sealed record NpcReplyPart(string Text, string? ImageSource = null);
+    internal sealed record NpcReplyPart(string Text, string? ImageSource = null, string? StickerReaction = null);
     private sealed record PhotoInput(string Text, string ImageUrl);
+
+    internal static IReadOnlyList<NpcReplyPart> SplitNpcReply(string text, bool privateChat)
+    {
+        // Native sticker is a separate, durable send part, not an emoji or image URL.
+        var matches = Regex.Matches(text, @"(?m)^[ \t]*\[sticker:(?<reaction>laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye)\][ \t]*\r?$");
+        if (matches.Count == 0)
+            return privateChat ? SplitPrivateReply(text) : SplitReply(text).Select(value => new NpcReplyPart(value)).ToArray();
+        // Strip all valid markers but send at most one sticker, after the text/photo.
+        var cleaned = Regex.Replace(text, @"(?m)^[ \t]*\[sticker:(?:laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye)\][ \t]*\r?$", "");
+        var parts = (privateChat ? SplitPrivateReply(cleaned) : SplitReply(cleaned).Select(value => new NpcReplyPart(value)).ToArray()).ToList();
+        parts.Add(new NpcReplyPart("", StickerReaction: matches[0].Groups["reaction"].Value));
+        return parts;
+    }
 
     // Keep the encrypted durable reply, including the explicit MCP image tool. An image on its
     // own line becomes a separate private send part, with the usual delivery fence.
@@ -446,6 +505,15 @@ public sealed class NpcDotSchema
                     "JobId" TEXT NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
                     "Sequence" BIGINT NOT NULL,
                     PRIMARY KEY ("JobId","Sequence")
+                );
+                CREATE TABLE IF NOT EXISTS "NpcDotGrants" (
+                    "AccountId" TEXT NOT NULL, "UserId" TEXT NOT NULL,
+                    "Role" TEXT NOT NULL CHECK ("Role" IN ('member','admin')),
+                    "Version" TEXT NOT NULL, PRIMARY KEY ("AccountId","UserId")
+                );
+                CREATE TABLE IF NOT EXISTS "NpcDotGrantCommands" (
+                    "Id" TEXT PRIMARY KEY NOT NULL, "AccountId" TEXT NOT NULL,
+                    "ActorId" TEXT NOT NULL, "Result" TEXT NOT NULL
                 );
                 """, ct);
             initialized = true;

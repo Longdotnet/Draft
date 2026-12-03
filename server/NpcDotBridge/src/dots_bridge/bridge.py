@@ -382,7 +382,9 @@ class DotsBridge:
                 "with the same request_id, direct image_url OR image_base64/content_type, caption and optional text. "
                 "If only the older reply_to_app tool is visible, put ![caption](direct HTTPS image URL) "
                 "on its own line in the final text; the relay uploads the actual image. "
-                "Use image URLs, not article pages. Do not claim delivery before the relay sends it."
+                "Use image URLs, not article pages. For a native Zalo sticker, append one "
+                "[sticker:cheer] (or laugh, love, wow, sad, sorry, facepalm, good_job, bye) "
+                "on its own line in reply_to_app when appropriate. Do not claim delivery before the relay sends it."
             )}
             if "image_url" in message.metadata:
                 if not valid_photo_url(message.metadata["image_url"]):

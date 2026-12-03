@@ -15,8 +15,16 @@ public sealed record NpcDotRoute(Uri BaseUrl, string ApiKey, string Channel, str
 public static class NpcDotRouting
 {
     public static bool Enabled(IConfiguration configuration) => configuration.GetValue("NpcDot:Enabled", false);
+    public static bool DynamicAccess(IConfiguration configuration) => configuration.GetValue("NpcDot:DynamicAccess", true);
+    public static bool GroupPilotEnabled(IConfiguration configuration) =>
+        DynamicAccess(configuration) && configuration.GetValue("NpcDot:GroupPilotEnabled", true);
+    public const string LocalGroupChannel = "npc-group-local";
+    public static NpcDotRoute LocalGroupRoute => new(new Uri("http://127.0.0.1/"), "", LocalGroupChannel, "local");
+    public static bool IsOwner(IConfiguration configuration, string accountId, string senderId) =>
+        ValidId(senderId) && accountId == configuration["NpcDot:AccountId"] &&
+        senderId == configuration["NpcDot:OwnerId"] && senderId != accountId;
 
-    public static NpcDotRoute? Resolve(IConfiguration configuration, NpcDotEvent incoming)
+    public static NpcDotRoute? Resolve(IConfiguration configuration, NpcDotEvent incoming, bool authorizedGroupActor = false)
     {
         if (!Enabled(configuration) || !ValidId(incoming.AccountId) || !ValidId(incoming.ThreadId) ||
             !ValidId(incoming.SenderId) || !ValidId(incoming.MessageId) ||
@@ -28,9 +36,20 @@ public static class NpcDotRouting
             return ValidId(owner) && incoming.SenderId == owner && incoming.ThreadId == owner
                 ? ReadRoute(configuration, "Personal", "npc-personal") : null;
         }
-        if (incoming.Scope != "group" || !configuration.GetValue("NpcDot:GroupEnabled", false)) return null;
-        var groups = (configuration["NpcDot:GroupIds"] ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        if (!groups.Contains(incoming.ThreadId, StringComparer.Ordinal)) return null;
+        if (incoming.Scope != "group") return null;
+        if (DynamicAccess(configuration))
+        {
+            if (!IsOwner(configuration, incoming.AccountId, incoming.SenderId) && !authorizedGroupActor) return null;
+        }
+        else
+        {
+            var groups = (configuration["NpcDot:GroupIds"] ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (!groups.Contains(incoming.ThreadId, StringComparer.Ordinal)) return null;
+        }
+        if (GroupPilotEnabled(configuration) && (incoming.Text.Equals("/npc ping", StringComparison.OrdinalIgnoreCase) ||
+            IsOwner(configuration, incoming.AccountId, incoming.SenderId) && NpcDotAccess.IsCommand(incoming.Text)))
+            return LocalGroupRoute;
+        if (!configuration.GetValue("NpcDot:GroupEnabled", false)) return null;
         var personal = ReadRoute(configuration, "Personal", "npc-personal");
         var group = ReadRoute(configuration, "Group", "npc-group");
         // Use a separately provisioned, group-only Dot and credential. Channel names

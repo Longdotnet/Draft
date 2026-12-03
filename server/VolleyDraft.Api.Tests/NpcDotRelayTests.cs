@@ -1,4 +1,5 @@
 using System.Net;
+using System.Diagnostics;
 using System.Net.Http.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -8,10 +9,11 @@ using VolleyDraft.Api.Data;
 using VolleyDraft.Api.Models;
 using VolleyDraft.Api.Services;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace VolleyDraft.Api.Tests;
 
-public sealed class NpcDotRelayTests
+public sealed class NpcDotRelayTests(ITestOutputHelper output)
 {
     private static Dictionary<string, string?> Settings() => new()
     {
@@ -20,6 +22,7 @@ public sealed class NpcDotRelayTests
         ["NpcDot:Personal:ApiKey"] = new string('p', 32),
         ["NpcDot:Personal:SubscriptionId"] = "sub_personal",
         ["NpcDot:GroupEnabled"] = "true", ["NpcDot:GroupIds"] = "allowed",
+        ["NpcDot:DynamicAccess"] = "false",
         ["NpcDot:Group:BaseUrl"] = "https://group.example/",
         ["NpcDot:Group:ApiKey"] = new string('g', 32), ["NpcDot:Group:SubscriptionId"] = "sub_group",
         ["Zalo:CredentialEncryptionKey"] = "test-only-key"
@@ -49,9 +52,11 @@ public sealed class NpcDotRelayTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Queue_is_durable_deduplicates_and_delivers_only_to_original_private_chat(bool includeImage)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Queue_is_durable_deduplicates_and_delivers_only_to_original_private_chat(bool includeImage, bool includeSticker)
     {
         var ct = CancellationToken.None;
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -62,7 +67,8 @@ public sealed class NpcDotRelayTests
         {
             await initial.Database.EnsureCreatedAsync(ct);
             initial.Users.Add(new User { Id = "admin", Email = "npc@example.test" });
-            initial.ZaloConnections.Add(new ZaloConnection { AdminUserId = "admin", AccountZaloId = "bot" });
+            initial.ZaloConnections.Add(new ZaloConnection { AdminUserId = "admin", AccountZaloId = "bot",
+                EncryptedCredentials = new ZaloCredentialProtector(configuration).Protect("{}") });
             await initial.SaveChangesAsync(ct);
         }
         var submits = 0;
@@ -72,6 +78,7 @@ public sealed class NpcDotRelayTests
         var wake = new NpcDotWake();
         var sentTexts = new List<string>();
         var sentImages = new List<string>();
+        var sentStickers = new List<string>();
         const string imageUrl = "https://upload.wikimedia.org/example.png";
         const string incomingImageUrl = "https://photo.talk.zdn.vn/photo.jpg?token=test";
         var incoming = includeImage ? Private with { ImageUrl = incomingImageUrl } : Private;
@@ -97,14 +104,19 @@ public sealed class NpcDotRelayTests
                     ? new[] { new { sequence = 7, kind = "progress", request_id = "req_1", channel = "npc-personal", text = "Working" } }
                     : [] });
             return Json(new { request_id = "req_1", channel = "npc-personal", subscription_id = "sub_personal",
-                reply_status = replyReady ? "replied" : "pending", delivery_status = "accepted", reply = replyReady ? (includeImage ? "PONG NPC\n![Example image](" + imageUrl + ")" : "PONG NPC") : null });
+                reply_status = replyReady ? "replied" : "pending", delivery_status = "accepted", reply = replyReady ? (includeImage ? "PONG NPC\n![Example image](" + imageUrl + ")" : "PONG NPC") + (includeSticker ? "\n[sticker:cheer]" : "") : null });
         });
         var transport = new DelegateHandler(async request =>
         {
             sends++;
-            Assert.Equal("/v1/npc-private-messages", request.RequestUri!.AbsolutePath);
             var payload = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>();
             Assert.Equal("owner", payload.GetProperty("threadId").GetString());
+            if (request.RequestUri!.AbsolutePath == "/v1/npc-private-stickers")
+            {
+                sentStickers.Add(payload.GetProperty("reaction").GetString()!);
+                return Json(new { sent = true, mock = false, messageId = "sticker-receipt" });
+            }
+            Assert.Equal("/v1/npc-private-messages", request.RequestUri!.AbsolutePath);
             var message = payload.GetProperty("message").GetString()!.TrimEnd();
             if (payload.TryGetProperty("imageSource", out var image) && image.ValueKind == System.Text.Json.JsonValueKind.String)
             {
@@ -160,6 +172,7 @@ public sealed class NpcDotRelayTests
             Assert.True(await Relay(worker).RunOneAsync(ct));
             Assert.True(await Relay(worker).RunOneAsync(ct));
             if (includeImage) Assert.True(await Relay(worker).RunOneAsync(ct));
+            if (includeSticker) Assert.True(await Relay(worker).RunOneAsync(ct));
             var row = await worker.NpcDotJobs.AsNoTracking().SingleAsync(ct);
             Assert.Equal("done", row.Status);
             Assert.Null(row.TextCipher);
@@ -167,7 +180,8 @@ public sealed class NpcDotRelayTests
             Assert.False(await Relay(worker).RunOneAsync(ct));
         }
         Assert.Equal(1, submits);
-        Assert.Equal(includeImage ? 4 : 3, sends);
+        Assert.Equal(3 + (includeImage ? 1 : 0) + (includeSticker ? 1 : 0), sends);
+        Assert.Equal(includeSticker ? new[] { "cheer" } : Array.Empty<string>(), sentStickers);
         Assert.Equal(includeImage ? new[] { imageUrl } : Array.Empty<string>(), sentImages);
         var expected = new List<string> { "Mình đã nhận yêu cầu, đang xử lý nhé.", "Working", "PONG NPC" };
         if (includeImage) expected.Add("Example image");
@@ -217,6 +231,130 @@ public sealed class NpcDotRelayTests
         var part = Assert.Single(parts);
         Assert.Equal(source, part.ImageSource);
         Assert.Equal("Actual image", part.Text);
+    }
+
+    [Fact]
+    public async Task Group_pilot_checks_live_uid_grants_and_never_calls_personal_dot()
+    {
+        var ct = CancellationToken.None;
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        var options = new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options;
+        var values = Settings();
+        values["NpcDot:DynamicAccess"] = "true";
+        values["NpcDot:GroupEnabled"] = "false";
+        var config = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        await using var db = new VolleyDraftDbContext(options);
+        await db.Database.EnsureCreatedAsync(ct);
+        db.Users.Add(new User { Id = "admin", Email = "pilot@example.test" });
+        db.ZaloConnections.Add(new ZaloConnection { AdminUserId = "admin", AccountZaloId = "bot" });
+        await db.SaveChangesAsync(ct);
+        var schema = new NpcDotSchema();
+        await schema.EnsureAsync(db, ct);
+        var access = new NpcDotAccess(db, config);
+        var sent = new List<string>();
+        var remoteCalls = 0;
+        using var provider = new HttpClient(new DelegateHandler(async request =>
+        {
+            Assert.Equal("/v1/group-messages", request.RequestUri!.AbsolutePath);
+            var payload = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+            Assert.Equal("new-group", payload.GetProperty("groupId").GetString());
+            sent.Add(payload.GetProperty("message").GetString()!);
+            return Json(new { sent = true, mock = false, messageId = "receipt-" + sent.Count });
+        })) { BaseAddress = new Uri("http://localhost:3000/") };
+        var relay = new NpcDotRelay(db, config, new ZaloCredentialProtector(config),
+            new Factory(new DelegateHandler(_ => { remoteCalls++; throw new InvalidOperationException(); })),
+            new ZaloBridgeClient(provider), schema, new NpcDotWake(), NullLogger<NpcDotRelay>.Instance);
+        var member = new NpcDotEvent("group", "bot", "new-group", "123456", "m1", "/npc ping");
+        Assert.False(await relay.EnqueueAsync(member, ct));
+        Assert.True(await relay.EnqueueAsync(member with { SenderId = "owner", MessageId = "o1" }, ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.Contains("super_admin", Assert.Single(sent));
+        Assert.Contains("Không có quyền", await access.ExecuteCommandAsync("bot", "123456", "private", "123456", "fake", "/npc grant 123456 admin", ct));
+        Assert.Contains("Đã cấp", await access.ExecuteCommandAsync("bot", "owner", "private", "owner", "grant1", "/npc grant 123456 member", ct));
+        Assert.True(await relay.EnqueueAsync(member, ct));
+        Assert.True(await relay.RunOneAsync(ct)); // ready, not sent yet
+        Assert.Contains("Đã thu hồi", await access.ExecuteCommandAsync("bot", "owner", "private", "owner", "revoke1", "/npc revoke 123456", ct));
+        await access.ExecuteCommandAsync("bot", "owner", "private", "owner", "grant1", "/npc grant 123456 member", ct);
+        Assert.False(await relay.EnqueueAsync(member with { MessageId = "m2" }, ct));
+        await access.ExecuteCommandAsync("bot", "owner", "private", "owner", "grant2", "/npc grant 123456 admin", ct);
+        Assert.True(await relay.RunOneAsync(ct)); // old grant version must fail even after re-grant
+        Assert.Single(sent);
+        Assert.True(await relay.EnqueueAsync(member with { MessageId = "m3" }, ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.Contains("admin", sent.Last());
+        Assert.Equal(2, sent.Count);
+        Assert.False(await relay.EnqueueAsync(member with { MessageId = "m4", Text = "AI group request" }, ct));
+        Assert.Equal(0, remoteCalls);
+        Assert.Equal(1, await db.NpcDotJobs.CountAsync(x => x.Status == "failed", ct));
+        Assert.Contains("123456: admin", await access.ExecuteCommandAsync("bot", "owner", "private", "owner", "list1", "/npc permissions", ct));
+        Assert.True(await relay.EnqueueAsync(member with { SenderId = "owner", MessageId = "g1", Text = "/npc grant 234567,345678 member" }, ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.Contains("234567, 345678", sent.Last());
+        Assert.NotNull(await access.ResolveAsync(member with { SenderId = "234567" }, ct));
+        Assert.False(await relay.EnqueueAsync(member with { MessageId = "fake-grant", Text = "/npc grant 456789 admin" }, ct));
+        Assert.True(await relay.EnqueueAsync(member with { SenderId = "owner", MessageId = "g2", Text = "/npc revoke 234567,345678" }, ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.Null(await access.ResolveAsync(member with { SenderId = "234567" }, ct));
+        Assert.Null(await access.ResolveAsync(member with { SenderId = "345678" }, ct));
+        await using var reopened = new VolleyDraftDbContext(options);
+        Assert.NotNull(await new NpcDotAccess(reopened, config).ResolveAsync(member, ct));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Sticker_markers_become_native_send_parts_and_are_limited(bool privateChat)
+    {
+        var parts = NpcDotRelay.SplitNpcReply("Haha!\n[sticker:laugh]\n[sticker:cheer]", privateChat);
+        Assert.Equal(2, parts.Count);
+        Assert.Equal("Haha!", parts[0].Text.Trim());
+        Assert.Equal("laugh", parts[1].StickerReaction);
+        Assert.Null(parts[1].ImageSource);
+        Assert.Equal("love", Assert.Single(NpcDotRelay.SplitNpcReply("[sticker:love]", privateChat)).StickerReaction);
+    }
+
+    [Fact]
+    public async Task Group_authorization_microbenchmark()
+    {
+        var ct = CancellationToken.None;
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        var options = new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options;
+        await using var db = new VolleyDraftDbContext(options);
+        await new NpcDotSchema().EnsureAsync(db, ct);
+        var values = Settings();
+        var legacy = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        values["NpcDot:DynamicAccess"] = "true";
+        var dynamic = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        var service = new NpcDotAccess(db, dynamic);
+        await service.ExecuteCommandAsync("bot", "owner", "private", "owner", "bench-grant", "/npc grant 123456 member", ct);
+        var request = Group with { SenderId = "123456" };
+        for (var i = 0; i < 50; i++)
+        {
+            Assert.NotNull(NpcDotRouting.Resolve(legacy, request));
+            Assert.NotNull(await service.ResolveAsync(request, ct));
+        }
+        const int samples = 1000;
+        var baseline = new double[samples];
+        var candidate = new double[samples];
+        for (var i = 0; i < samples; i++)
+        {
+            var t = Stopwatch.GetTimestamp();
+            var oldRoute = NpcDotRouting.Resolve(legacy, request);
+            baseline[i] = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
+            t = Stopwatch.GetTimestamp();
+            var newRoute = await service.ResolveAsync(request, ct);
+            candidate[i] = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
+            Assert.Equal(oldRoute!.Channel, newRoute!.Route.Channel);
+        }
+        Array.Sort(baseline);
+        Array.Sort(candidate);
+        output.WriteLine($"NPC ACL microbenchmark (SQLite memory, 50 warmups, {samples} paired samples): static mean={baseline.Average():F4}ms p50={baseline[499]:F4}ms p95={baseline[949]:F4}ms; dynamic mean={candidate.Average():F4}ms p50={candidate[499]:F4}ms p95={candidate[949]:F4}ms");
     }
 
     private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) { Content = JsonContent.Create(value) };

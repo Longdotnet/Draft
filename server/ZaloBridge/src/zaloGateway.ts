@@ -361,7 +361,10 @@ async function postWebhook(
         body: JSON.stringify(event),
         signal: AbortSignal.timeout(45_000),
       });
-      if (response.ok) return;
+      if (response.ok) return true;
+      // A denied NPC candidate is not a transport fault; leave the existing group
+      // business handlers intact. No retry and no forwarding to the Dot.
+      if (webhookUrl.endsWith("/dot-events") && response.status === 403) return false;
       const body = await response.text();
       throw new Error(`VolleyDraft webhook returned ${response.status}: ${body.slice(0, 300)}`);
     } catch (error) {
@@ -544,6 +547,8 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
     isSelf: message.isSelf,
     kind: message.type === ThreadType.User ? "private" : message.type === ThreadType.Group ? "group" : "other",
     trackedGroup: listener.groupIds.has(normalizeId(message.threadId)),
+    mentionedBot: normalizeMentions(message.data.mentions).some(mention => mention.uid === listener.botId),
+    mentions: normalizeMentions(message.data.mentions),
   });
   if (dotEvent) {
     // Keep this event separate from the existing group analytics / business handlers.
@@ -554,13 +559,13 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
       const url = new URL(listener.webhookUrl);
       url.pathname = url.pathname.replace(/\/events\/?$/, "/dot-events");
       if (!url.pathname.endsWith("/dot-events")) throw new Error("Invalid NPC event endpoint");
-      await postWebhook(listener, dotEvent, url.toString());
+      const accepted = await postWebhook(listener, dotEvent, url.toString());
       npcDotInboundGate.commit(reservation);
+      if (accepted) return;
     } catch (error) {
       npcDotInboundGate.release(reservation);
       throw error;
     }
-    return;
   }
   if (message.type !== ThreadType.Group) return;
   const groupId = normalizeId(message.threadId);

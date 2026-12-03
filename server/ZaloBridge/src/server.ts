@@ -465,6 +465,27 @@ app.post("/v1/group-stickers", async (request, response) => {
   ));
 });
 
+app.post("/v1/npc-private-stickers", async (request, response) => {
+  const { accountId, threadId, reaction, idempotencyKey } = request.body ?? {};
+  if (typeof accountId !== "string" || typeof threadId !== "string" ||
+      !isStickerReaction(reaction) || typeof idempotencyKey !== "string" ||
+      !idempotencyKey || idempotencyKey.length > 128) {
+    response.status(400).json({ error: "Invalid NPC sticker request" });
+    return;
+  }
+  if (!isNpcPrivateTarget(accountId, threadId)) {
+    response.status(403).json({ error: "NPC private target not authorized" });
+    return;
+  }
+  const credentials = credentialsFrom(request);
+  zaloProviderTrafficGovernor.bindAccount(accountId, credentials);
+  response.json(await outboundStickerIdempotency.run(
+    { accountId, groupId: "npc-private:" + threadId, idempotencyKey },
+    { reaction },
+    () => sendGroupSticker({ accountId, groupId: threadId, credentials, reaction }, true),
+  ));
+});
+
 app.use((error: unknown, request: Request, response: Response, _next: NextFunction) => {
   const descriptor = classifyBridgeError(error);
   response.setHeader("x-volley-bridge-error-source", descriptor.source);

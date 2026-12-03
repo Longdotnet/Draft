@@ -196,6 +196,16 @@ public sealed class ZaloBridgeClient
         SendGroupMessagePartAsync(accountId, groupId, message, [], null, idempotencyKey,
             null, null, null, parentMessageId);
 
+    internal async Task<BridgeSendMessageResponse> SendNpcStickerAsync(string scope, string accountId,
+        string threadId, string reaction, JsonElement credentials, string idempotencyKey, CancellationToken ct)
+    {
+        var privateChat = scope == "private";
+        using var response = await httpClient.PostAsJsonAsync(
+            privateChat ? "v1/npc-private-stickers" : "v1/group-stickers",
+            new { accountId, threadId, groupId = threadId, reaction, credentials, idempotencyKey }, ct);
+        return await ReadAsync<BridgeSendMessageResponse>(response);
+    }
+
     public async Task<BridgeSendMessageResponse> SendGroupMessageAsync(
         string accountId,
         string groupId,

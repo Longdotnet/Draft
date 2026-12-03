@@ -201,6 +201,10 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "Inspect it and respond to the owner's question; never infer unseen pixels. "
             "For private NPC Zalo image requests, use reply_with_image as the final reply instead. "
             "It sends real photo attachments via the Zalo relay. "
+            "For Zalo conversations you may append one native sticker marker on its own line in reply_to_app, "
+            "such as [sticker:laugh], [sticker:cheer], [sticker:love], [sticker:wow], [sticker:sad], "
+            "[sticker:sorry], [sticker:facepalm], [sticker:good_job], or [sticker:bye]. "
+            "Use an appropriate sticker for casual conversation or when requested; avoid stickers on serious or operational replies. "
             "Only one final reply is stored per request; retry the same reply if needed. "
             "You may call report_progress with the request_id and plain text to "
             "send intermediate updates. Each new update needs its own unique "
@@ -291,6 +295,10 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         Small images can use data:image/png;base64,... instead of a URL, within
         the text length limit. Do not use sandbox paths, invented URLs, or image
         data in progress messages. At most three images are attached per reply.
+
+        For Zalo requests, append one [sticker:cheer] (or laugh, love, wow, sad,
+        sorry, facepalm, good_job, bye) on its own line for a native Zalo sticker.
+        The relay sends it separately after the text. Do not claim delivery before receipt.
 
         Repeating the same request_id and text succeeds without duplicating the
         reply. A different second final reply for the same request is rejected.

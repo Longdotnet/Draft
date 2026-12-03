@@ -36,7 +36,7 @@ type MinimalStickerClient = {
 
 const runtime = ZaloRuntime as unknown as {
   Zalo: new (options: Record<string, unknown>) => MinimalStickerClient;
-  ThreadType: { Group: number };
+  ThreadType: { Group: number; User: number };
 };
 
 const { Zalo, ThreadType } = runtime;
@@ -104,7 +104,7 @@ export async function findStickerForRequest(api: StickerLookupApi, request: Send
   throw new Error(`No native Zalo sticker found for reaction ${request.reaction}`);
 }
 
-async function sendGroupStickerCore(request: SendGroupStickerRequest): Promise<BridgeStickerResult> {
+async function sendGroupStickerCore(request: SendGroupStickerRequest, privateChat = false): Promise<BridgeStickerResult> {
   if (mockMode) {
     console.log(`[Zalo mock sticker -> ${request.groupId}] ${request.reaction}`);
     return { sent: true, mock: true, messageId: null };
@@ -115,26 +115,27 @@ async function sendGroupStickerCore(request: SendGroupStickerRequest): Promise<B
   // sendSticker itself is one governed attempt. It is never retried here; if Zalo
   // accepted the side effect but the response was lost, caller idempotency still owns
   // retry suppression rather than replaying the provider mutation inside this method.
-  const result = await api.sendSticker(sticker, request.groupId, ThreadType.Group);
+  const result = await api.sendSticker(sticker, request.groupId, privateChat ? ThreadType.User : ThreadType.Group);
   const messageId = result && typeof result === "object" && "msgId" in result
     ? String((result as { msgId?: number | string }).msgId ?? "").trim() || null
     : null;
   return { sent: true, mock: false, messageId };
 }
 
-export async function sendGroupSticker(request: SendGroupStickerRequest): Promise<BridgeStickerResult> {
-  const idempotencyKey = request.idempotencyKey?.trim();
+export async function sendGroupSticker(request: SendGroupStickerRequest, privateChat = false): Promise<BridgeStickerResult> {
+  const rawKey = request.idempotencyKey?.trim();
+  const idempotencyKey = rawKey ? JSON.stringify([request.accountId, request.groupId, privateChat, rawKey]) : undefined;
   const now = Date.now();
   for (const [key, entry] of outgoingIdempotency) {
     if (entry.expiresAt <= now) outgoingIdempotency.delete(key);
   }
 
-  if (!idempotencyKey) return sendGroupStickerCore(request);
+  if (!idempotencyKey) return sendGroupStickerCore(request, privateChat);
 
   const existing = outgoingIdempotency.get(idempotencyKey);
   if (existing && existing.expiresAt > now) return existing.result;
 
-  const result = sendGroupStickerCore(request).catch((error) => {
+  const result = sendGroupStickerCore(request, privateChat).catch((error) => {
     outgoingIdempotency.delete(idempotencyKey);
     throw error;
   });
