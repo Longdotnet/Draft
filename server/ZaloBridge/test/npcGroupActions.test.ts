@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {executeNpcActionWithApi, NpcOriginalCache, validateFileInput, type NpcAction, type NpcActionApi} from "../src/npcGroupActions.js";
+import {NpcObservedHistory} from "../src/npcObservedHistory.js";
 const request:NpcAction={accountId:"100",groupId:"200",actorId:"300",messageId:"400",action:"react",args:{reaction:"heart"},allowAdmin:true,deadlineUnixSeconds:Math.floor(Date.now()/1000)+180};
 const raw={msgId:"400",cliMsgId:"401",uidFrom:"300",msgType:"webchat",ts:String(Date.now()),content:"test",ttl:0};
 const cache=new NpcOriginalCache();cache.remember("100","200","300","400",raw);
@@ -50,4 +51,62 @@ test("video and voice use provider upload receipts rather than invented media UR
   assert.equal((await exec("send_voice",{base64})).receiptId,"88");
   assert.equal((await exec("send_voice",{url:"https://127.0.0.1/a.m4a"})).status,"rejected");
   assert.equal(uploads.length,3);
+});
+
+test("reminder reads normalize provider data and distinguish empty from malformed",async()=>{
+  let boardCalls=0;
+  const api={getListReminder:async()=>[{id:"777",params:JSON.stringify({title:"Meeting"}),startTime:Date.now()+60000,repeat:1,creatorId:"secret"}],
+    getListBoard:async()=>{boardCalls++;return {items:[]};}};
+  const exec=()=>executeNpcActionWithApi(api as unknown as NpcActionApi,{...request,action:"list_reminders",args:{}},original,3,run);
+  const result=await exec();
+  assert.equal(result.status,"ok");
+  assert.equal((result.data as any).reminders[0].title,"Meeting");
+  assert.ok(!JSON.stringify(result).includes("secret"));
+  assert.equal(boardCalls,0);
+  api.getListReminder=async()=>[];
+  assert.equal((await exec()).status,"ok");
+  assert.equal(boardCalls,0);
+});
+
+test("failed reminder endpoint falls back to timed notes in the same group only",async()=>{
+  const api={getListReminder:async()=>{throw new SyntaxError("invalid payload");},
+    getListBoard:async(_:unknown,g:string)=>{assert.equal(g,"200");return {items:[
+      {boardType:1,data:{id:"12",type:0,startTime:-1,params:{title:"plain note"}}},
+      {boardType:1,data:{id:"13",type:0,startTime:Date.now()+60000,repeat:0,params:{title:"Reminder"}}},
+      {boardType:3,data:{id:"14",type:0,startTime:Date.now(),params:{title:"poll"}}}
+    ]};}};
+  const result=await executeNpcActionWithApi(api as unknown as NpcActionApi,{...request,action:"list_reminders",args:{}},original,3,run);
+  assert.equal(result.status,"ok");
+  assert.equal((result.data as any).source,"zalo_group_board");
+  assert.equal((result.data as any).complete,false);
+  assert.deepEqual((result.data as any).reminders.map((r:any)=>r.title),["Reminder"]);
+});
+
+test("history empty or unavailable is not reported as successful empty history",async()=>{
+  const api={getGroupChatHistory:async()=>({groupMsgs:[]})};
+  const r={...request,action:"group_history" as const,args:{hours:1,limit:10}};
+  assert.equal((await executeNpcActionWithApi(api as unknown as NpcActionApi,r,original,3,run)).reason,"history_unavailable");
+  const populated={getGroupChatHistory:async()=>({groupMsgs:[{data:{ts:Math.floor(Date.now()/1000),content:"test https://example.com/secret",dName:"Member"}}]})};
+  const result=await executeNpcActionWithApi(populated as unknown as NpcActionApi,r,original,3,run);
+  assert.equal(result.status,"ok");
+  assert.equal((result.data as any).messages[0].text,"test [link]");
+  assert.equal((await executeNpcActionWithApi(populated as unknown as NpcActionApi,{...r,allowAdmin:false},original,3,run)).status,"rejected");
+});
+
+test("observed history retains accepted turns and opt-in group text without cross-group leakage",()=>{
+  let now=Date.now();
+  const history=new NpcObservedHistory(()=>now);
+  const msg={msgId:"9",ts:now,content:"real text https://example.com",dName:"123456789"};
+  history.observe("200",msg,false);
+  assert.equal(history.read("200",1,50).length,0);
+  history.observe("200",msg,false,true);
+  history.observe("200",msg,false,true);
+  assert.deepEqual(history.read("200",1,50).map(x=>[x.sender,x.text]),[["Member","real text [link]"]]);
+  history.enable("200");
+  history.observe("200",{...msg,msgId:"10",content:"ordinary group text"},false);
+  history.observe("201",{...msg,msgId:"11",content:"unrelated"},false);
+  assert.equal(history.read("200",1,50).length,2);
+  assert.equal(history.read("201",1,50).length,0);
+  now+=25*3600_000;
+  assert.equal(history.read("200",24,50).length,0);
 });

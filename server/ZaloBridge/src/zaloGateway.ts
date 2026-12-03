@@ -20,6 +20,7 @@ import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
 import { createNpcPollWithApi, npcPollMemberIds, type NpcPollInput } from "./npcPoll.js";
 import { buildNpcMentions, type NpcRichReply } from "./npcRichReply.js";
 import { executeNpcActionWithApi, NpcOriginalCache, type NpcAction, type NpcActionApi, type NpcActionResult } from "./npcGroupActions.js";
+import { NpcObservedHistory } from "./npcObservedHistory.js";
 import type {
   BridgeBoardPage,
   BridgeGroup,
@@ -290,6 +291,7 @@ type ActiveListener = {
   botId: string;
   startedAt: number;
   pendingManualCloseEvents: number;
+  npcHistory?: NpcObservedHistory;
 };
 
 function publicError(error: unknown): string {
@@ -572,6 +574,9 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
       if (!url.pathname.endsWith("/dot-events")) throw new Error("Invalid NPC event endpoint");
       const accepted = await postWebhook(listener, dotEvent, url.toString());
       npcDotInboundGate.commit(reservation);
+      if(accepted&&dotEvent.scope==="group"&&!dotEvent.adminCommand&&!dotEvent.imageUrl&&activeListeners.get(accountId)===listener){
+        (listener.npcHistory??=new NpcObservedHistory()).observe(dotEvent.threadId,message.data,message.isSelf,true);
+      }
       if (consumesNpcCandidate(dotEvent, accepted)) return;
     } catch (error) {
       npcDotInboundGate.release(reservation);
@@ -580,6 +585,8 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
   }
   if (message.type !== ThreadType.Group) return;
   const groupId = normalizeId(message.threadId);
+  if(!dotEvent&&activeListeners.get(accountId)===listener)
+    listener.npcHistory?.observe(groupId,message.data,message.isSelf);
   if (!listener.groupIds.has(groupId)) return;
 
   if (message.isSelf) {
@@ -963,12 +970,23 @@ export async function executeNpcGroupAction(request:NpcAction):Promise<NpcAction
   const original=npcOriginalMessages.get(accountId,groupId,actorId,request.messageId);
   // The existing listener is a governed SDK proxy. Reads are individually paced;
   // only mutations acquire the outer provider lock, never nested read locks.
-  return executeNpcActionWithApi(api as unknown as NpcActionApi,request,original,Number(BoardType.Poll),
+  const result=await executeNpcActionWithApi(api as unknown as NpcActionApi,request,original,Number(BoardType.Poll),
     fn=>zaloProviderTrafficGovernor.runWithAccount(accountId,async()=>{
       if(activeListeners.get(accountId)!==listener||Date.now()>=deadlineUnixSeconds*1000)
         throw new Error("NPC action expired or listener changed");
       return fn();
     },"npc.action."+request.action));
+  if(request.action==="group_history"&&request.allowAdmin&&
+     (result.status==="ok"||result.reason==="history_unavailable")&&
+     activeListeners.get(accountId)===listener&&Date.now()<deadlineUnixSeconds*1000){
+    const history=listener.npcHistory??=new NpcObservedHistory();
+    history.enable(groupId);
+    if(result.reason==="history_unavailable"){
+      const messages=history.read(groupId,Number(request.args.hours),Number(request.args.limit));
+      if(messages.length)return {status:"ok",data:{source:"observed_npc_group_text",complete:false,messages}};
+    }
+  }
+  return result;
 }
 
 // A typing pulse is not a message and must not consume the normal reply path.

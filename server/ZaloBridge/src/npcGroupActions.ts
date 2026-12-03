@@ -1,6 +1,9 @@
 import { normalizeId, normalizePoll } from "./pollLogic.js";
 import { loadNpcDotImage } from "./npcDotImage.js";
 import { TextDecoder } from "node:util";
+import { npcHistoryText } from "./npcObservedHistory.js";
+import { isZaloRateLimitError, upstreamErrorCode } from "./bridgeErrors.js";
+import { isHistoryEndpointUnavailable } from "./messageHistoryLogic.js";
 
 export const npcActionKinds = ["react","quote_reply","list_polls","read_poll","vote_poll","create_reminder","list_reminders","send_file","send_video","send_voice","group_history","verify_membership"] as const;
 export type NpcActionKind = typeof npcActionKinds[number];
@@ -17,7 +20,7 @@ export type NpcActionApi = {
   getPollDetail(id:number):Promise<Record<string,unknown>>;
   votePoll(id:number,options:number[]):Promise<{options?:Record<string,unknown>[]}>;
   createReminder(options:{title:string;startTime:number;repeat:number},groupId:string,type:number):Promise<Record<string,unknown>>;
-  getListReminder(options:{page:number;count:number},groupId:string,type:number):Promise<Record<string,unknown>[]>;
+  getListReminder(options:{page:number;count:number},groupId:string,type:number):Promise<unknown>;
   uploadAttachment(source:Attachment,threadId:string,type:number):Promise<{fileType:string;fileUrl?:string;normalUrl?:string;thumbUrl?:string}[]>;
   sendVideo(options:{msg?:string;videoUrl:string;thumbnailUrl:string;duration?:number;width?:number;height?:number},threadId:string,type:number):Promise<{msgId?:unknown}>;
   sendVoice(options:{voiceUrl:string},threadId:string,type:number):Promise<{msgId?:unknown}>;
@@ -31,6 +34,20 @@ const receipt = (v:unknown):NpcActionResult=>{
   const value=normalizeId(v);
   return /^[1-9]\d{0,159}$/.test(value)?{status:"ok",receiptId:value}:{status:"uncertain",reason:"provider_receipt_missing"};
 };
+function reminderView(r:Record<string,unknown>){
+  let params=r.params;
+  if(typeof params==="string"){try{params=JSON.parse(params);}catch{params=null;}}
+  const time=Number(r.startTime);
+  const repeat=Number(r.repeat);
+  return {id:normalizeId(r.id??r.reminderId),title:record(params)?String(params.title??"").slice(0,200):"",
+    start_time_ms:Number.isFinite(time)&&time>0?time:null,
+    repeat:r.repeat!=null&&Number.isInteger(repeat)&&repeat>=0&&repeat<=3?repeat:null};
+}
+function logNpcReadFailure(operation:string,error:unknown){
+  console.warn("[NPC] provider read unavailable",{operation,
+    kind:error instanceof SyntaxError?"parse":error instanceof TypeError?"type":isHistoryEndpointUnavailable(error)?"http_404":"provider",
+    code:upstreamErrorCode(error)});
+}
 const adminActions=new Set(["vote_poll","create_reminder"]);
 const reactionCodes:Record<string,string>={heart:"/-heart",like:"/-strong",laugh:":>",wow:":o",sad:":-((",angry:":-h",none:""};
 const repeatModes:Record<string,number>={once:0,daily:1,weekly:2,monthly:3};
@@ -139,14 +156,16 @@ export async function executeNpcActionWithApi(api:NpcActionApi,request:NpcAction
       const raw=await api.getGroupChatHistory(groupId,Number(a.limit));
       const since=Date.now()-Number(a.hours)*3600000;
       const messages=(raw.groupMsgs??[]).flatMap(x=>{
-        const d=x.data;let time=Number(d?.ts);
-        if(time<1000000000000)time*=1000;
-        if(!d||typeof d.content!=="string"||!Number.isFinite(time)||time<since||time>Date.now()+60000)return [];
-        return [{sender:String(d.dName??(x.isSelf?"NPC":"Member")).slice(0,100),
-          text:d.content.replace(/https?:\/\/\S+/gu,"[link]").slice(0,1200),sent_at:new Date(time).toISOString()}];
+        const value=x.data&&npcHistoryText(x.data,x.isSelf);
+        return value&&Date.parse(value.sent_at)>=since?[value]:[];
       }).sort((a,b)=>a.sent_at.localeCompare(b.sent_at)).slice(-Number(a.limit));
+      if(!messages.length)return reject("history_unavailable");
       return {status:"ok",data:{source:"zalo_recent_text",complete:false,messages}};
-    }catch{return reject("history_unavailable");}
+    }catch(error){
+      if(isZaloRateLimitError(error))throw error;
+      logNpcReadFailure("group_history",error);
+      return reject("history_unavailable");
+    }
   }
   if(action==="react"){
     if(!keys(a,["reaction"])||typeof a.reaction!=="string"||!Object.hasOwn(reactionCodes,a.reaction))return reject("invalid_reaction");
@@ -192,10 +211,39 @@ export async function executeNpcActionWithApi(api:NpcActionApi,request:NpcAction
   }
   if(action==="list_reminders"){
     if(!keys(a,[]))return reject("invalid_reminder");
-    const reminders=await api.getListReminder({page:1,count:30},groupId,1);
-    return {status:"ok",data:{complete:reminders.length<30,reminders:reminders.slice(0,30).map(r=>({
-      id:normalizeId(r.id??r.reminderId),title:record(r.params)?String(r.params.title??"").slice(0,200):"",
-      start_time_ms:r.startTime,repeat:r.repeat}))}};
+    try{
+      const reminders=await api.getListReminder({page:1,count:30},groupId,1);
+      if(Array.isArray(reminders)&&reminders.every(record)){
+        const normalized=reminders.slice(0,30).map(reminderView);
+        if(normalized.every(r=>id(r.id)&&r.start_time_ms!==null))
+          return {status:"ok",data:{source:"zalo_reminders",complete:reminders.length<30,reminders:normalized}};
+      }
+      console.warn("[NPC] reminder payload unrecognized");
+    }catch(error){
+      if(isZaloRateLimitError(error))throw error;
+      logNpcReadFailure("list_reminders",error);
+    }
+    // zca-js creates reminders and notes through topic/createv2. A reminder has
+    // a positive startTime; a plain note uses -1. Read the same group's board
+    // if the dedicated listing fails, but never claim this is a complete list.
+    try{
+      const reminders=new Map<string,ReturnType<typeof reminderView>>();
+      for(let page=1;page<=3;page++){
+        const board=await api.getListBoard({page,count:50},groupId);
+        if(!Array.isArray(board.items))return reject("reminder_unavailable");
+        for(const item of board.items){
+          if(item.boardType!==1||!record(item.data)||Number(item.data.type)!==0)continue;
+          const r=reminderView(item.data);
+          if(id(r.id)&&r.start_time_ms!==null)reminders.set(r.id,r);
+        }
+        if(board.items.length<50||reminders.size>=30)break;
+      }
+      return {status:"ok",data:{source:"zalo_group_board",complete:false,reminders:[...reminders.values()].slice(0,30)}};
+    }catch(error){
+      if(isZaloRateLimitError(error))throw error;
+      logNpcReadFailure("list_reminders_board",error);
+      return reject("reminder_unavailable");
+    }
   }
   if(action==="send_file"){
     const attachment=validateFileInput(a);if(!attachment)return reject("invalid_file");

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/prepare-nlu-model.mjs --if-enabled",
+    "build": "node scripts/patch-zca-reminder.mjs && tsc -p tsconfig.json && node scripts/prepare-nlu-model.mjs --if-enabled",
     "nlu:prepare": "node scripts/prepare-nlu-model.mjs",
     "start": "node --import ./dist/webhookFetchReliability.js dist/server.js",
     "dev": "tsx watch src/server.ts",

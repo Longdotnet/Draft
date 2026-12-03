@@ -15,6 +15,7 @@ ENV NODE_ENV=production
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
+COPY --from=build /app/node_modules/zca-js/dist/apis/getListReminder.js ./node_modules/zca-js/dist/apis/getListReminder.js
 COPY --from=build /app/dist/src ./dist
 COPY --from=build /app/dist/nlu-model ./dist/nlu-model
 USER node

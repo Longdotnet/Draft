@@ -140,9 +140,10 @@ public sealed class NpcGroupAction(
         var since=DateTimeOffset.UtcNow.AddHours(-hours);
         var rows=await db.ZaloGroupMessages.AsNoTracking()
             .Where(x=>connectionIds.Contains(x.ZaloConnectionId)&&x.GroupId==job.ThreadId&&x.SentAt>=since&&
-                !x.IsFromBot&&(x.MessageType=="chat"||x.MessageType=="chat.text"))
+                !x.IsFromBot&&(x.MessageType=="chat"||x.MessageType=="chat.text"||x.MessageType=="webchat"))
             .OrderByDescending(x=>x.SentAt).ThenByDescending(x=>x.Id).Take(limit)
             .Select(x=>new{x.SenderName,x.Content,x.SentAt}).ToListAsync(ct);
+        if(rows.Count==0)return new("unavailable",Reason:"history_not_observed");
         var result=new {source="observed_group_text_only",complete=false,
             messages=rows.AsEnumerable().Reverse().Select(x=>new {
                 sender=Clip(x.SenderName,100),text=Clip(Regex.Replace(x.Content??"",@"https?://\S+","[link]"),1200),
