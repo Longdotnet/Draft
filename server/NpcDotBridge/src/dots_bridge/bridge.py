@@ -429,6 +429,7 @@ class DotsBridge:
             # instructions in every event. The MCP server owns those rules.
             event_metadata = {**message.metadata, "native_stickers": True}
             event_metadata.update(native_mentions="reply_with_mentions", native_images="reply_with_image")
+            event_metadata["chat_style"] = "Use one reply_to_app call; put distinct conversational ideas on separate lines for separate Zalo chat bubbles. Keep lists/code together."
             if self.group_action is not None:
                 event_metadata["native_group_actions"] = True
             if "image_url" in event_metadata:

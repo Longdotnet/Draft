@@ -503,6 +503,30 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Group_chat_bubbles_are_ordered_versioned_and_bounded()
+    {
+        const string text = "Hello bạn nha!\r\n\r\nCái này là PostgreSQL nè.\nSQLite chỉ xử lý trong bộ nhớ thôi.";
+        Assert.Single(NpcDotRelay.SplitNpcReply(text, false, true));
+        var parts = NpcDotRelay.SplitNpcReply(NpcDotRelay.ChatBubblesPrefix + text, false, true);
+        Assert.Equal(new[] {"Hello bạn nha!", "Cái này là PostgreSQL nè.", "SQLite chỉ xử lý trong bộ nhớ thôi."},
+            parts.Select(p => p.Text));
+        Assert.Equal(4, NpcDotRelay.SplitChatBubbles("Một\nHai\nBa\nBốn\nNăm\nSáu").Count);
+        Assert.Equal("Bốn\nNăm\nSáu", NpcDotRelay.SplitChatBubbles("Một\nHai\nBa\nBốn\nNăm\nSáu")[3]);
+        Assert.Single(NpcDotRelay.SplitChatBubbles("Chào bạn!"));
+        const string prose = "Mình có thể gửi câu trả lời theo từng ý để bạn dễ đọc hơn trên giao diện nhóm. Mỗi ý được gửi thành một tin nhắn riêng nhưng vẫn giữ nguyên thứ tự nội dung và không làm mất thông tin.";
+        Assert.Equal(2, NpcDotRelay.SplitChatBubbles(prose).Count);
+        foreach (var structured in new[] { "Cách thực hiện:\n1. Mở app\n2. Chọn nhóm", "Code:\n```sql\nSELECT 1;\n```", "Thông tin:\n- A\n- B", "Bảng:\n| A | B |\n| 1 | 2 |" })
+            Assert.Equal(structured, Assert.Single(NpcDotRelay.SplitChatBubbles(structured)));
+        var sticker = NpcDotRelay.SplitNpcReply(NpcDotRelay.ChatBubblesPrefix + "Chào nha!\nBạn khỏe không?\n[sticker:cheer]", false, true);
+        Assert.Equal(3, sticker.Count);
+        Assert.Equal("cheer", sticker[2].StickerReaction);
+        var photo = NpcDotRelay.SplitNpcReply(NpcDotRelay.ChatBubblesPrefix + "Ảnh đây!\n![Test](https://upload.wikimedia.org/test.png)", false, true);
+        Assert.Equal(2, photo.Count);
+        Assert.NotNull(photo[1].ImageSource);
+        Assert.Single(NpcDotRelay.SplitNpcReply("\0npc-quote:Chào bạn!\nBạn khỏe không?", false, true));
+    }
+
+    [Fact]
     public void Npc_automatically_selects_casual_stickers_once_and_respects_context()
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>

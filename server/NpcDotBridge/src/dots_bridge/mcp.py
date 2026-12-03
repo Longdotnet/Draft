@@ -250,6 +250,10 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "For greetings and ordinary text chat, the event already contains the request_id and text. "
             "Use one reply_to_app call directly with a concise answer; no get_message, progress update, "
             "web search, computer use or extra lookup is needed unless the request actually requires it. "
+            "For natural Zalo conversation, put each distinct conversational idea on its own line in "
+            "that single final text. The relay sends those lines as separate native chat bubbles in order, "
+            "normally at most four; keep brief answers as one line and code, tables, lists and steps together. "
+            "Do not send multiple final tool calls or use progress messages as chat bubbles. "
             "When metadata.previous_turn is present, it contains a bounded earlier turn from the same "
             "group and actor. Optional earlier_turns gives up to two older turns in chronological order. "
             "Interpret follow-up text against that data, not personal memory. "
@@ -348,6 +352,10 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         text: Annotated[str, Field(min_length=1, max_length=64000)],
     ) -> dict[str, Any]:
         """Send one final reply to the application request identified by request_id.
+
+        For group NPC chat, write separate conversational ideas on separate lines
+        in this one text argument. The relay sends separate native Zalo bubbles.
+        Keep short answers short and structured lists/code together.
 
         For a private NPC Zalo request, put each image on its own Markdown line:
         ![Caption](https://upload.wikimedia.org/path/image.png)

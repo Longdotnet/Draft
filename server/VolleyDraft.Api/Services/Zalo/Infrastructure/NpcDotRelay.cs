@@ -302,6 +302,11 @@ public sealed class NpcDotRelay(
                             // must not change the number or order of outgoing parts.
                             var planned = PlanExpressiveReply(reply, job.AccountId, job.ThreadId,
                                 job.Scope, job.Id, configuration, DateTimeOffset.UtcNow);
+                            if (job.Scope == "group" && NpcDotRouting.GroupOnly(configuration) &&
+                                configuration.GetValue("NpcDot:ChatBubblesEnabled", true) &&
+                                !job.MessageId.StartsWith("schedule:", StringComparison.Ordinal) &&
+                                !planned.StartsWith("\0", StringComparison.Ordinal))
+                                planned = ChatBubblesPrefix + planned;
                             job.ReplyCipher = protector.Protect(planned);
                             job.Status = "ready";
                             job.NextAt = Now;
@@ -591,6 +596,7 @@ public sealed class NpcDotRelay(
     internal sealed record NpcReplyPart(string Text, string? ImageSource = null, string? StickerReaction = null, string[]? MentionNames = null, bool QuoteOriginal = false);
     private sealed record PhotoInput(string Text, string ImageUrl);
     private sealed record FollowInput(string Text, string PreviousRequestId);
+    internal const string ChatBubblesPrefix = "\0npc-chat-v1:";
 
     internal static string PlanExpressiveReply(string reply, string accountId, string threadId,
         string scope, string jobId, IConfiguration configuration, DateTimeOffset now)
@@ -605,6 +611,10 @@ public sealed class NpcDotRelay(
 
     internal static IReadOnlyList<NpcReplyPart> SplitNpcReply(string text, bool privateChat, bool groupRich = false)
     {
+        // Version the stored plan: an upgrade cannot change part numbers of a
+        // reply that was already partially delivered by an older worker.
+        var chatBubbles = groupRich && text.StartsWith(ChatBubblesPrefix, StringComparison.Ordinal);
+        if (chatBubbles) text = text[ChatBubblesPrefix.Length..];
         if(groupRich&&text.StartsWith("\0npc-quote:",StringComparison.Ordinal))
         {
             var quoted=text[11..];
@@ -628,10 +638,10 @@ public sealed class NpcDotRelay(
         // Native sticker is a separate, durable send part, not an emoji or image URL.
         var matches = Regex.Matches(text, @"(?m)^[ \t]*\[sticker:(?<reaction>laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye|none)\][ \t]*\r?$");
         if (matches.Count == 0)
-            return privateChat || groupRich ? SplitPrivateReply(text, groupRich) : SplitReply(text).Select(value => new NpcReplyPart(value)).ToArray();
+            return privateChat || groupRich ? SplitPrivateReply(text, groupRich, chatBubbles) : SplitReply(text).Select(value => new NpcReplyPart(value)).ToArray();
         // Strip all valid markers but send at most one sticker, after the text/photo.
         var cleaned = Regex.Replace(text, @"(?m)^[ \t]*\[sticker:(?:laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye|none)\][ \t]*\r?$", "");
-        var parts = (privateChat || groupRich ? SplitPrivateReply(cleaned, groupRich) : SplitReply(cleaned).Select(value => new NpcReplyPart(value)).ToArray()).ToList();
+        var parts = (privateChat || groupRich ? SplitPrivateReply(cleaned, groupRich, chatBubbles) : SplitReply(cleaned).Select(value => new NpcReplyPart(value)).ToArray()).ToList();
         if (!matches.Any(m => m.Groups["reaction"].Value == "none"))
             parts.Add(new NpcReplyPart("", StickerReaction: matches[0].Groups["reaction"].Value));
         return parts;
@@ -640,7 +650,7 @@ public sealed class NpcDotRelay(
 
     // Keep the encrypted durable reply, including the explicit MCP image tool. An image on its
     // own line becomes a separate private send part, with the usual delivery fence.
-    internal static IReadOnlyList<NpcReplyPart> SplitPrivateReply(string text, bool groupRich = false)
+    internal static IReadOnlyList<NpcReplyPart> SplitPrivateReply(string text, bool groupRich = false, bool chatBubbles = false)
     {
         var matches = Regex.Matches(text,
             @"(?m)^[ \t]*!\[(?<alt>[^\]\r\n]{0,180})\]\((?<src>https://[^\s()]{1,1500}|data:image/(?:png|jpeg|webp" +
@@ -648,6 +658,10 @@ public sealed class NpcDotRelay(
         var parts = new List<NpcReplyPart>();
         var start = 0;
         var images = 0;
+        // Explicit photo replies remain a caption + attachment, not a burst
+        // of tiny text messages. Plain conversational replies get bubbles.
+        if (chatBubbles && matches.Count == 0)
+            return SplitChatBubbles(text).Select(value => new NpcReplyPart(value)).ToArray();
         foreach (Match match in matches)
         {
             parts.AddRange(SplitReply(text[start..match.Index]).Select(value => new NpcReplyPart(value)));
@@ -661,6 +675,30 @@ public sealed class NpcDotRelay(
         }
         parts.AddRange(SplitReply(text[start..]).Select(value => new NpcReplyPart(value)));
         return parts;
+    }
+
+    internal static IReadOnlyList<string> SplitChatBubbles(string text)
+    {
+        text = text.Trim();
+        if (text.Length == 0) return [];
+        // Keep structured answers intact (code, steps, lists, tables, headings).
+        // This also avoids splitting numbered values or Markdown links.
+        if (text.Contains("```", StringComparison.Ordinal) || text.Contains("~~~", StringComparison.Ordinal) ||
+            Regex.IsMatch(text, @"(?m)^\s*(?:[-*+]\s+|\d+[.)]\s+|\| |#{1,6}\s+| {4}\S)"))
+            return SplitReply(text);
+        var ideas = Regex.Split(text, @"\r?\n+").Select(x => x.Trim())
+            .Where(x => x.Length > 0).ToArray();
+        // Older tool catalogs may still produce one paragraph. Break only at
+        // clear sentence boundaries in longer plain prose, never URLs/decimals.
+        if (ideas.Length == 1 && text.Length >= 150 &&
+            !text.Contains("://", StringComparison.Ordinal) && !text.Contains('`'))
+            ideas = Regex.Split(text, @"(?<=[!?…]|(?<!\b\p{Lu})\.)\s+(?=\p{Lu})")
+                .Select(x => x.Trim()).Where(x => x.Length > 0).ToArray();
+        // At most four conversational parts (provider length limit still applies).
+        // Merge the tail instead of dropping content or flooding the group.
+        if (ideas.Length > 4)
+            ideas = [.. ideas.Take(3), string.Join("\n", ideas.Skip(3))];
+        return ideas.SelectMany(SplitReply).ToArray();
     }
 
     internal static IReadOnlyList<string> SplitReply(string text)
