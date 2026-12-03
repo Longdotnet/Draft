@@ -384,7 +384,9 @@ class DotsBridge:
                 "on its own line in the final text; the relay uploads the actual image. "
                 "Use image URLs, not article pages. For a native Zalo sticker, append one "
                 "[sticker:cheer] (or laugh, love, wow, sad, sorry, facepalm, good_job, bye) "
-                "on its own line in reply_to_app when appropriate. Do not claim delivery before the relay sends it."
+                "on its own line in reply_to_app. Choose stickers proactively in casual conversation "
+                "without waiting for an explicit request; use [sticker:none] in sensitive or technical contexts "
+                "to suppress automatic fallback. Do not claim delivery before the relay sends it."
             )}
             if "image_url" in message.metadata:
                 if not valid_photo_url(message.metadata["image_url"]):
@@ -397,6 +399,13 @@ class DotsBridge:
                     "If the image cannot be read, explain the failure and ask for a resend. Never guess image contents."
                 )
                 event_text += "\n\n[Ảnh đính kèm từ Zalo: gọi get_message với request_id của event để xem ảnh thật trước khi trả lời câu hỏi.]"
+        if message.channel == "npc-group" and message.metadata.get("source") == "zalo-group":
+            event_metadata = {**message.metadata, "reply_capability": (
+                "Choose a native Zalo sticker proactively for appropriate casual conversation. "
+                "Append one [sticker:laugh], [sticker:cheer], [sticker:love], [sticker:wow], "
+                "[sticker:sad], [sticker:sorry], [sticker:facepalm], [sticker:good_job] or [sticker:bye] "
+                "on its own line in reply_to_app. Use [sticker:none] for sensitive or operational messages."
+            )}
         event = {
             "eventId": event_id,
             "name": EVENT_NAME,

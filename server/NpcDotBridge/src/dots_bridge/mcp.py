@@ -204,7 +204,11 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "For Zalo conversations you may append one native sticker marker on its own line in reply_to_app, "
             "such as [sticker:laugh], [sticker:cheer], [sticker:love], [sticker:wow], [sticker:sad], "
             "[sticker:sorry], [sticker:facepalm], [sticker:good_job], or [sticker:bye]. "
-            "Use an appropriate sticker for casual conversation or when requested; avoid stickers on serious or operational replies. "
+            "Choose an appropriate native sticker proactively, even when the user did not ask for one, "
+            "when the conversation is playful, celebratory, affectionate or a casual farewell. "
+            "For example, a funny exchange can end with [sticker:laugh]. "
+            "For serious, sensitive, technical or operational replies use plain text; append [sticker:none] "
+            "if a sticker would be inappropriate. Do not send a sticker on every turn. "
             "Only one final reply is stored per request; retry the same reply if needed. "
             "You may call report_progress with the request_id and plain text to "
             "send intermediate updates. Each new update needs its own unique "
@@ -298,7 +302,10 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
 
         For Zalo requests, append one [sticker:cheer] (or laugh, love, wow, sad,
         sorry, facepalm, good_job, bye) on its own line for a native Zalo sticker.
-        The relay sends it separately after the text. Do not claim delivery before receipt.
+        Choose it proactively for natural casual reactions, without waiting for a
+        sticker request. Use [sticker:none] to suppress automatic expressive fallback
+        in serious or technical contexts. The relay sends it separately after the text.
+        Do not claim delivery before receipt.
 
         Repeating the same request_id and text succeeds without duplicating the
         reply. A different second final reply for the same request is rejected.

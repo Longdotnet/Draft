@@ -187,7 +187,11 @@ public sealed class NpcDotRelay(
                             Finish(job, "failed", "invalid_reply");
                         else
                         {
-                            job.ReplyCipher = protector.Protect(reply);
+                            // Decide once before persisting the reply plan. Restarts/retries
+                            // must not change the number or order of outgoing parts.
+                            var planned = PlanExpressiveReply(reply, job.AccountId, job.ThreadId,
+                                job.Scope, job.Id, configuration, DateTimeOffset.UtcNow);
+                            job.ReplyCipher = protector.Protect(planned);
                             job.Status = "ready";
                             job.NextAt = Now;
                             job.Attempts = 0;
@@ -393,16 +397,27 @@ public sealed class NpcDotRelay(
     internal sealed record NpcReplyPart(string Text, string? ImageSource = null, string? StickerReaction = null);
     private sealed record PhotoInput(string Text, string ImageUrl);
 
+    internal static string PlanExpressiveReply(string reply, string accountId, string threadId,
+        string scope, string jobId, IConfiguration configuration, DateTimeOffset now)
+    {
+        // Model choice (including explicitly opting out) wins over inference.
+        if (reply.Contains("[sticker:", StringComparison.Ordinal)) return reply;
+        return ZaloStickerPolicy.TryPlanNpc(accountId, threadId, scope, reply, jobId, configuration, now, out var reaction)
+            ? reply + "\n[sticker:" + ZaloStickerPolicy.ToWireValue(reaction) + "]"
+            : reply;
+    }
+
     internal static IReadOnlyList<NpcReplyPart> SplitNpcReply(string text, bool privateChat)
     {
         // Native sticker is a separate, durable send part, not an emoji or image URL.
-        var matches = Regex.Matches(text, @"(?m)^[ \t]*\[sticker:(?<reaction>laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye)\][ \t]*\r?$");
+        var matches = Regex.Matches(text, @"(?m)^[ \t]*\[sticker:(?<reaction>laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye|none)\][ \t]*\r?$");
         if (matches.Count == 0)
             return privateChat ? SplitPrivateReply(text) : SplitReply(text).Select(value => new NpcReplyPart(value)).ToArray();
         // Strip all valid markers but send at most one sticker, after the text/photo.
-        var cleaned = Regex.Replace(text, @"(?m)^[ \t]*\[sticker:(?:laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye)\][ \t]*\r?$", "");
+        var cleaned = Regex.Replace(text, @"(?m)^[ \t]*\[sticker:(?:laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye|none)\][ \t]*\r?$", "");
         var parts = (privateChat ? SplitPrivateReply(cleaned) : SplitReply(cleaned).Select(value => new NpcReplyPart(value)).ToArray()).ToList();
-        parts.Add(new NpcReplyPart("", StickerReaction: matches[0].Groups["reaction"].Value));
+        if (!matches.Any(m => m.Groups["reaction"].Value == "none"))
+            parts.Add(new NpcReplyPart("", StickerReaction: matches[0].Groups["reaction"].Value));
         return parts;
     }
 

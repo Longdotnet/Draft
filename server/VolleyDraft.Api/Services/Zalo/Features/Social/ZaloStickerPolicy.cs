@@ -99,6 +99,49 @@ internal static class ZaloStickerPolicy
         return null;
     }
 
+    // NPC's reply is already contextualized by the Dot. Only infer from very
+    // clear casual cues when the Dot did not explicitly choose a sticker.
+    // Do not use the legacy volleyball parent-message key format here.
+    internal static bool TryPlanNpc(string accountId, string threadId, string scope,
+        string reply, string jobId, IConfiguration configuration, DateTimeOffset now,
+        out ZaloStickerReaction reaction)
+    {
+        reaction = default;
+        if (!configuration.GetValue("NpcDot:AutoStickerEnabled", true)) return false;
+        var clean = reply.Trim();
+        if (clean.Length is 0 or > 260 || clean.Contains('\n') || clean.Contains('\r') ||
+            clean.Contains('[') || clean.Contains('`') || clean.Contains("://", StringComparison.Ordinal) ||
+            LooksOperational(clean)) return false;
+        var normalized = ZaloBotIntelligence.Normalize(clean);
+        if (HasAny(normalized, "loi ", "error", "exception", "sql", "deploy", "benchmark", "bao cao",
+            "thu hoi", "cap quyen", "benh", "qua doi", "tai nan", "mat mat", "nguy hiem", "khong vui",
+            "khong buon cuoi", "khong nen cuoi", "khong co gi vui")) return false;
+        // Strong signals only; ordinary words such as "cười" inside a sentence
+        // are insufficient. Sadness/apology need an explicit contextual choice.
+        var strong = HasAny(clean, "😂", "🤣", "😆", "🥳", "🎉", "🥰", "🫶", "😮", "👏", "👋", "=))") ||
+            new[] { "haha", "hehe", "wow", "chuc mung", "hay lam", "qua dinh", "ngu ngon", "tam biet" }
+                .Any(prefix => normalized == prefix || normalized.StartsWith(prefix + " ", StringComparison.Ordinal));
+        if (!strong) return false;
+        var inferred = InferReaction(clean);
+        if (inferred is null || inferred is ZaloStickerReaction.Sad or ZaloStickerReaction.Sorry or ZaloStickerReaction.Facepalm)
+            return false;
+        var chance = Math.Clamp(configuration.GetValue("NpcDot:AutoStickerChancePercent", 100), 0, 100);
+        if (chance == 0 || StableBucket(jobId, inferred.Value) >= chance) return false;
+        var cooldown = Math.Clamp(configuration.GetValue("NpcDot:AutoStickerCooldownSeconds", 30), 0, 3600);
+        var key = $"npc:{accountId}:{scope}:{threadId}";
+        while (true)
+        {
+            if (LastSentByGroup.TryGetValue(key, out var previous))
+            {
+                if (now - previous < TimeSpan.FromSeconds(cooldown)) return false;
+                if (LastSentByGroup.TryUpdate(key, now, previous)) break;
+            }
+            else if (LastSentByGroup.TryAdd(key, now)) break;
+        }
+        reaction = inferred.Value;
+        return true;
+    }
+
     internal static string ToWireValue(ZaloStickerReaction reaction) => reaction switch
     {
         ZaloStickerReaction.Laugh => "laugh",

@@ -195,3 +195,13 @@ its actual subscription and uses its existing temporary HTTPS tunnel.
 - A final Dot response may contain one standalone `[sticker:cheer]` marker (also
   laugh, love, wow, sad, sorry, facepalm, good_job, bye). The relay sends a native
   sticker as a separate fenced part to the original private or group chat.
+- The Dot is encouraged to choose a sticker proactively for casual conversation,
+  without waiting for a request. If no marker is present, the relay can infer a
+  sticker from strong casual cues in a short reply. The automatic fallback
+  defaults to a 30-second per-chat in-process cooldown and a 100% chance for
+  eligible replies. Configure `NpcDot__AutoStickerEnabled`,
+  `NpcDot__AutoStickerCooldownSeconds`, and `NpcDot__AutoStickerChancePercent`.
+  The explicit `[sticker:none]` choice suppresses fallback and is not sent as text.
+  The selected sticker is persisted in the reply plan before delivery, so a
+  restart does not change the send parts. Operational and sensitive replies
+  should remain plain text. Animated GIF delivery is not part of this feature.

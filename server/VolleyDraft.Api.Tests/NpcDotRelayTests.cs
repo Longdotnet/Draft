@@ -319,6 +319,32 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Npc_automatically_selects_casual_stickers_once_and_respects_context()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>
+        {
+            ["NpcDot:AutoStickerCooldownSeconds"] = "30"
+        }).Build();
+        var now = DateTimeOffset.UtcNow;
+        var thread = Guid.NewGuid().ToString("N");
+        string Plan(string reply, int seconds = 0, string scope = "private") =>
+            NpcDotRelay.PlanExpressiveReply(reply, "bot", thread, scope, "job", config, now.AddSeconds(seconds));
+        Assert.EndsWith("[sticker:laugh]", Plan("Haha mắc cười quá 😂"));
+        Assert.Equal("Haha vui quá 😂", Plan("Haha vui quá 😂", 1));
+        Assert.EndsWith("[sticker:cheer]", Plan("Chúc mừng nha 🎉", 31));
+        Assert.EndsWith("[sticker:laugh]", Plan("Haha vui quá 😂", 1, "group"));
+        foreach (var serious in new[] { "SQL bị lỗi 😂", "Haha nhưng bạn đang gặp tai nạn", "Đã cấp quyền 🎉", "Báo cáo benchmark 🎉",
+                     "Hướng dẫn gửi ảnh", "Không có gì vui 😂", "Xin lỗi bạn 🙏", "Một dòng\nHaha 😂", "https://example.com 😂" })
+            Assert.Equal(serious, Plan(serious, 90));
+        const string explicitChoice = "Haha vui quá 😂\n[sticker:wow]";
+        Assert.Equal(explicitChoice, Plan(explicitChoice, 90));
+        var suppressed = NpcDotRelay.SplitNpcReply(Plan("Haha 😂\n[sticker:none]", 90), true);
+        Assert.Single(suppressed);
+        Assert.Null(suppressed[0].StickerReaction);
+        Assert.DoesNotContain("[sticker:", suppressed[0].Text);
+    }
+
+    [Fact]
     public async Task Group_authorization_microbenchmark()
     {
         var ct = CancellationToken.None;
