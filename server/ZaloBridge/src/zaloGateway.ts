@@ -17,6 +17,7 @@ import { wrapProviderReadApi } from "./providerApiBoundary.js";
 import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
 import { consumesNpcCandidate, isNpcPrivateTarget, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
 import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
+import { createNpcPollWithApi, type NpcPollInput } from "./npcPoll.js";
 import type {
   BridgeBoardPage,
   BridgeGroup,
@@ -92,6 +93,7 @@ type MinimalZaloApi = AvatarProfileApi & {
     count?: number;
   }>;
   getPollDetail(pollId: string): Promise<Record<string, unknown>>;
+  createPoll(options: NpcPollInput & { expiredTime: number; allowAddNewOption: boolean; hideVotePreview: boolean; isAnonymous: boolean }, groupId: string): Promise<{poll_id?: unknown}>;
   getGroupMembersInfo(ids: string[]): Promise<{ profiles?: Record<string, Record<string, unknown>> }>;
   getUserInfo(ids: string[]): Promise<{
     changed_profiles?: Record<string, Record<string, unknown>>;
@@ -854,6 +856,27 @@ export async function leaveGroup(accountId: string, groupId: string): Promise<{ 
   await listener.api.leaveGroup(target, false);
   console.info(`[Zalo bridge] left group ${target} for account ${account}`);
   return { left: true, mock: false };
+}
+
+export async function createNpcGroupPoll(accountId: string, groupId: string, actorId: string, poll: NpcPollInput, deadlineUnixSeconds: number) {
+  const expired = () => Date.now() >= deadlineUnixSeconds * 1000;
+  if (expired()) return { created: false, mock: false, pollId: null };
+  const listener = activeListeners.get(accountId);
+  if (mockMode || !listener?.api || accountId === actorId) throw new Error("Native poll provider unavailable");
+  const api = listener.api;
+  // Recheck actual membership from the current provider, not from the model.
+  // Listener API already wraps read methods in the provider governor.
+  // An outer governor here would acquire the same serialized lock twice.
+  const info = await api.getGroupInfo([groupId]);
+  const group = info.gridInfoMap?.[groupId];
+  const ids = new Set([...readMemberIds(group?.memberIds), ...membersFromCurrentList(group?.currentMems).map(x => x.zaloUserId)]);
+  if (!group || !ids.has(actorId)) return { created: false, mock: false, pollId: null };
+  if (activeListeners.get(accountId) !== listener) throw new Error("Native poll listener changed");
+  return zaloProviderTrafficGovernor.runWithAccount(accountId, async () => {
+    if (expired()) return { created: false, mock: false, pollId: null };
+    if (activeListeners.get(accountId) !== listener) throw new Error("Native poll listener changed");
+    return createNpcPollWithApi(api, groupId, poll);
+  }, "npc.poll.create");
 }
 
 export async function sendGroupMessage(request: SendGroupMessageRequest) {

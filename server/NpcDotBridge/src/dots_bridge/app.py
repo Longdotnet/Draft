@@ -134,8 +134,11 @@ def create_app(
         if settings.group_only:
             subscriptions = await bridge.list_subscriptions()
             active = sum(s["channel"] == "npc-group" for s in subscriptions)
-            return JSONResponse({"status": "ok", "profile": "group-only",
-                                 "groupReady": active == 1, "activeGroupSubscriptions": active})
+            result = {"status": "ok", "profile": "group-only",
+                      "groupReady": active == 1, "activeGroupSubscriptions": active}
+            if bridge.poll_action is not None:
+                result["nativePollTool"] = True
+            return JSONResponse(result)
         return JSONResponse({"status": "ok"})
 
     async def subscriptions(request: Request):

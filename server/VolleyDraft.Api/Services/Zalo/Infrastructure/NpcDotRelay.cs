@@ -586,6 +586,8 @@ public sealed class NpcDotSchema
                 );
                 CREATE INDEX IF NOT EXISTS "IX_NpcDotJobs_Status_NextAt"
                     ON "NpcDotJobs" ("Status", "NextAt");
+                CREATE INDEX IF NOT EXISTS "IX_NpcDotJobs_RequestId"
+                    ON "NpcDotJobs" ("RequestId");
                 CREATE TABLE IF NOT EXISTS "NpcDotNotices" (
                     "JobId" TEXT NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
                     "Sequence" BIGINT NOT NULL,
@@ -599,6 +601,10 @@ public sealed class NpcDotSchema
                 CREATE TABLE IF NOT EXISTS "NpcDotGrantCommands" (
                     "Id" TEXT PRIMARY KEY NOT NULL, "AccountId" TEXT NOT NULL,
                     "ActorId" TEXT NOT NULL, "Result" TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS "NpcDotPollReceipts" (
+                    "JobId" TEXT PRIMARY KEY NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
+                    "PayloadHash" TEXT NOT NULL, "Status" TEXT NOT NULL, "PollId" TEXT NULL
                 );
                 """, ct);
             initialized = true;

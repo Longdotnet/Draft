@@ -383,6 +383,19 @@ class Store:
 
         return await self.run(query)
 
+    async def require_group_poll_request(self, request_id: str) -> None:
+        def check(db):
+            row = db.execute("SELECT * FROM messages WHERE request_id=?", (request_id,)).fetchone()
+            if not row:
+                raise BridgeError("message_not_found", "No matching message.", 404)
+            self._require_active_request(db, row)
+            metadata = json.loads(row["metadata"])
+            if (row["channel"] != "npc-group" or metadata.get("source") != "zalo-group"
+                    or metadata.get("actor_role") not in ("super_admin", "admin")
+                    or row["reply"] is not None):
+                raise BridgeError("poll_not_allowed", "An active group admin request is required.", 403)
+        await self.run(check)
+
     async def save_reply(self, request_id: str, text: str) -> dict:
         def save(db):
             db.execute("BEGIN IMMEDIATE")

@@ -191,6 +191,15 @@ public sealed class ZaloBridgeClient
         return await ReadAsync<BridgeSendMessageResponse>(response);
     }
 
+    internal async Task<NpcPollProviderReceipt> CreateNpcGroupPollAsync(
+        string accountId, string groupId, string actorId, string question, string[] options,
+        bool allowMultiChoices, long deadlineUnixSeconds, CancellationToken ct)
+    {
+        using var response = await httpClient.PostAsJsonAsync("v1/npc-group-polls",
+            new { accountId, groupId, actorId, question, options, allowMultiChoices, deadlineUnixSeconds }, ct);
+        return await ReadAsync<NpcPollProviderReceipt>(response);
+    }
+
     public Task<BridgeSendMessageResponse> SendNpcGroupMessageAsync(
         string accountId, string groupId, string message, string idempotencyKey, string parentMessageId) =>
         SendGroupMessagePartAsync(accountId, groupId, message, [], null, idempotencyKey,

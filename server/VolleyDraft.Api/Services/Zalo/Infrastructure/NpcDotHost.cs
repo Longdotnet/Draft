@@ -24,6 +24,8 @@ public sealed class NpcDotHost(IConfiguration config, ILogger<NpcDotHost> logger
                 };
                 process.StartInfo.Environment["NPC_DOT_PROFILE"] =
                     NpcDotRouting.GroupOnly(config) ? "group-inplace" : "personal";
+                if (NpcDotRouting.GroupOnly(config) && config.GetValue("NpcDot:PollEnabled", true))
+                    process.StartInfo.Environment["NPC_DOT_ACTION_KEY"] = NpcPollActionGate.Key;
                 if (!process.Start()) throw new InvalidOperationException("NPC process unavailable");
                 try { await process.WaitForExitAsync(stoppingToken); }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

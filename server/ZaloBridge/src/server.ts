@@ -25,6 +25,7 @@ import { isStickerReaction } from "./stickerLogic.js";
 import { sendGroupSticker } from "./stickerGateway.js";
 import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
 import { isNpcPrivateTarget } from "./npcDotRouting.js";
+import { normalizeNpcPoll } from "./npcPoll.js";
 import {
   drainWebhookDeliveries,
   getWebhookDeliveryStats,
@@ -42,6 +43,7 @@ import {
   getMembers,
   getPoll,
   getPolls,
+  createNpcGroupPoll,
   getQrLogin,
   getUserProfiles,
   sendGroupMessage,
@@ -352,6 +354,17 @@ app.post("/v1/npc-private-messages", async (request, response) => {
     () => zaloProviderTrafficGovernor.runWithAccount(accountId,
       () => sendNpcPrivateMessage(accountId, threadId, message, imageSource, imageCaption), "message.send"),
   ));
+});
+
+app.post("/v1/npc-group-polls", async (request, response) => {
+  const {accountId, groupId, actorId, deadlineUnixSeconds} = request.body ?? {};
+  const poll = normalizeNpcPoll(request.body);
+  if (![accountId, groupId, actorId].every(x => typeof x === "string" && /^[1-9]\d{0,159}$/.test(x)) || !poll ||
+      !Number.isSafeInteger(deadlineUnixSeconds) || deadlineUnixSeconds > Date.now()/1000 + 1805) {
+    response.status(400).json({error:"Invalid NPC poll input"});
+    return;
+  }
+  response.json(await createNpcGroupPoll(accountId, groupId, actorId, poll, deadlineUnixSeconds));
 });
 
 app.post("/v1/group-messages", async (request, response) => {

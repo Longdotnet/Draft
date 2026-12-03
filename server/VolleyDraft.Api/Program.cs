@@ -76,6 +76,7 @@ builder.Services.AddScoped<ZaloInboundCoordinator>();
 builder.Services.AddSingleton<NpcDotSchema>();
 builder.Services.AddSingleton<NpcDotWake>();
 builder.Services.AddScoped<NpcDotRelay>();
+builder.Services.AddScoped<NpcPollAction>();
 builder.Services.AddHostedService<NpcDotRelayWorker>();
 builder.Services.AddHostedService<NpcDotChangeWorker>();
 builder.Services.AddHostedService<NpcDotHost>();
@@ -375,6 +376,13 @@ app.MapPost("/api/internal/zalo/dot-events", async (
     return await relay.EnqueueAsync(incoming, cancellationToken)
         ? Results.Accepted(value: new { accepted = true })
         : Results.StatusCode(403);
+});
+
+app.MapPost("/api/internal/zalo/npc-create-poll", async (
+    HttpContext context, NpcPollActionRequest incoming, NpcPollAction action, CancellationToken ct) =>
+{
+    if (!NpcPollActionGate.Allows(context)) return Results.NotFound();
+    return Results.Ok(await action.ExecuteAsync(incoming, ct));
 });
 
 app.MapPost("/api/internal/zalo/membership-events", async (

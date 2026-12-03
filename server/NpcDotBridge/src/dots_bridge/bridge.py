@@ -45,11 +45,12 @@ NPC_IMAGE_MAX_BASE64 = 240000
 class DotsBridge:
     """Persistent single-owner bridge. Use create_app() for HTTP and MCP access."""
 
-    def __init__(self, settings: Settings, *, webhook_post=post_webhook, state=None):
+    def __init__(self, settings: Settings, *, webhook_post=post_webhook, state=None, poll_action=None):
         self.settings = settings
         self.owner_user_id = settings.owner_user_id
         self.store = Store(settings.db_path, settings.storage_key, state=state)
         self.webhook_post = webhook_post
+        self.poll_action = poll_action if settings.group_only else None
         self._worker: asyncio.Task | None = None
         self._wake = asyncio.Event()
         self._change_epoch = uuid4().hex
@@ -421,6 +422,8 @@ class DotsBridge:
                 "[sticker:sad], [sticker:sorry], [sticker:facepalm], [sticker:good_job] or [sticker:bye] "
                 "on its own line in reply_to_app. Use [sticker:none] for sensitive or operational messages."
             )}
+            if self.poll_action is not None and message.metadata.get("actor_role") in ("admin", "super_admin"):
+                event_metadata["poll_capability"] = "For an explicit request to create a Zalo poll, call create_poll using this request_id, title as question and separate options. Clarify ambiguous details. Confirm success only on a created receipt; then reply_to_app."
         event = {
             "eventId": event_id,
             "name": EVENT_NAME,
@@ -487,6 +490,14 @@ class DotsBridge:
             except TimeoutError:
                 pass
         return f"{self._change_epoch}:{self._change_sequence}"
+
+    async def create_poll(self, request_id: str, question: str, options: list[str],
+                          allow_multi_choices: bool = False) -> dict:
+        if self.poll_action is None:
+            raise BridgeError("poll_unavailable", "Native poll creation is not connected.", 503)
+        await self.initialize()
+        await self.store.require_group_poll_request(request_id)
+        return await self.poll_action(request_id, question, options, allow_multi_choices)
 
     async def reply_to_app(self, request_id: str, text: str) -> dict:
         if not isinstance(text, str) or not text.strip() or len(text) > 64000:
