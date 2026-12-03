@@ -74,8 +74,10 @@ builder.Services.AddScoped<ZaloScheduledDraftService>();
 builder.Services.AddScoped<ZaloOverbookService>();
 builder.Services.AddScoped<ZaloInboundCoordinator>();
 builder.Services.AddSingleton<NpcDotSchema>();
+builder.Services.AddSingleton<NpcDotWake>();
 builder.Services.AddScoped<NpcDotRelay>();
 builder.Services.AddHostedService<NpcDotRelayWorker>();
+builder.Services.AddHostedService<NpcDotChangeWorker>();
 builder.Services.AddHostedService<NpcDotHost>();
 builder.Services.AddHttpClient("NpcDotHost", client => client.Timeout = TimeSpan.FromSeconds(40))
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false });

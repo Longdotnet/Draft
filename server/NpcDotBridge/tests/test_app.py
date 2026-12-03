@@ -81,6 +81,35 @@ async def running_app(tmp_path, *, start_worker=False):
             yield client, app, bridge, webhook
 
 
+async def test_change_cursor_requires_app_auth_and_wakes_without_polling(tmp_path):
+    async with running_app(tmp_path) as (client, _, bridge, _):
+        assert (await client.get("/api/changes")).status_code == 401
+        headers = {"Authorization": "Bearer " + API_KEY}
+        token = (await login(client))["access_token"]
+        await subscribe(client, token)
+        message = await bridge.send_message("Wake test", channel="chat")
+        request_id = message["request_id"]
+        assert await bridge.process_next()
+        initial = (await client.get("/api/changes", headers=headers)).json()["cursor"]
+        pending = asyncio.create_task(client.get("/api/changes", params={"after": initial}, headers=headers))
+        await asyncio.sleep(0.02)
+        assert not pending.done()
+        await bridge.report_progress(request_id, "Working", idempotency_key="wake-progress")
+        result = await asyncio.wait_for(pending, timeout=1)
+        assert result.status_code == 200
+        assert result.json()["cursor"] != initial
+        # A caller arriving after the change must also see the new cursor.
+        assert (await client.get("/api/changes", params={"after": initial}, headers=headers)).json() == result.json()
+        assert (await bridge.list_response_messages(request_id))[0]["text"] == "Working"
+        cursor = result.json()["cursor"]
+        pending = asyncio.create_task(client.get("/api/changes", params={"after": cursor}, headers=headers))
+        await asyncio.sleep(0.02)
+        assert not pending.done()
+        await bridge.reply_to_app(request_id, "Done")
+        assert (await asyncio.wait_for(pending, timeout=1)).json()["cursor"] != cursor
+        assert (await bridge.get_message(request_id))["reply"] == "Done"
+
+
 async def login(client, *, scope="events:read messages:reply"):
     response = await client.get(
         "/authorize",

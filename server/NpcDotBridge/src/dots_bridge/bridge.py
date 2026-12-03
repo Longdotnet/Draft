@@ -46,6 +46,9 @@ class DotsBridge:
         self.webhook_post = webhook_post
         self._worker: asyncio.Task | None = None
         self._wake = asyncio.Event()
+        self._change_epoch = uuid4().hex
+        self._change_sequence = 0
+        self._change_event = asyncio.Event()
         self._has_received_handlers = False
         self._receiver = ReceivedDispatcher(
             list_received=self.list_received,
@@ -412,6 +415,24 @@ class DotsBridge:
         await self.initialize()
         return public_message(await self.store.message(request_id))
 
+    def _notify_change(self):
+        # In-process hint only, after the durable transaction commits.
+        # A new epoch after restart forces subscribers to reconcile.
+        self._change_sequence += 1
+        previous = self._change_event
+        self._change_event = asyncio.Event()
+        previous.set()
+
+    async def wait_for_change(self, after: str, timeout: float = 15.0) -> str:
+        current = f"{self._change_epoch}:{self._change_sequence}"
+        if after == current:
+            event = self._change_event
+            try:
+                await asyncio.wait_for(event.wait(), timeout)
+            except TimeoutError:
+                pass
+        return f"{self._change_epoch}:{self._change_sequence}"
+
     async def reply_to_app(self, request_id: str, text: str) -> dict:
         if not isinstance(text, str) or not text.strip() or len(text) > 64000:
             raise BridgeError("invalid_reply", "Reply must contain 1–64000 characters.", 422)
@@ -424,6 +445,8 @@ class DotsBridge:
         await self.initialize()
         row = await self.store.save_reply(request_id, text)
         self._receiver.notify()
+        self._notify_change()
+        logger.info("NPC latency request=%s stage=reply_committed utc_ms=%d", request_id, int(row["replied_at"] * 1000))
         return {
             "request_id": row["request_id"],
             "reply": row["reply"],
@@ -447,6 +470,7 @@ class DotsBridge:
             progress.request_id, progress.text, idempotency_key=progress.idempotency_key
         )
         self._receiver.notify()
+        self._notify_change()
         return result
 
     async def cancel_request(self, request_id: str, *, superseded_by: str) -> dict:
@@ -464,6 +488,7 @@ class DotsBridge:
             cancellation.request_id, superseded_by=cancellation.superseded_by
         )
         self._receiver.notify()
+        self._notify_change()
         return result
 
     async def send_to_app(
@@ -542,6 +567,7 @@ class DotsBridge:
                 await self.store.delivery_result(
                     row["request_id"], "accepted", status_code, None, time.time()
                 )
+                logger.info("NPC latency request=%s stage=event_accepted utc_ms=%d", row["request_id"], int(time.time() * 1000))
                 return True
             transient = status_code in {408, 425, 429} or status_code >= 500
             retry_after = response.headers.get("retry-after")

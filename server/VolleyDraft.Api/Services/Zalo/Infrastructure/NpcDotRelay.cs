@@ -11,10 +11,11 @@ namespace VolleyDraft.Api.Services;
 /// It never uses the volleyball AI gateway or its conversation memory.</summary>
 public sealed class NpcDotRelay(
     VolleyDraftDbContext db, IConfiguration configuration, ZaloCredentialProtector protector,
-    IHttpClientFactory clients, ZaloBridgeClient zalo, NpcDotSchema schema, ILogger<NpcDotRelay> logger)
+    IHttpClientFactory clients, ZaloBridgeClient zalo, NpcDotSchema schema, NpcDotWake wake, ILogger<NpcDotRelay> logger)
 {
     private const int LeaseSeconds = 180;
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    private bool PerformanceV2 => configuration.GetValue("NpcDot:PerformanceV2", true);
 
     public async Task<bool> EnqueueAsync(NpcDotEvent incoming, CancellationToken ct)
     {
@@ -26,7 +27,7 @@ public sealed class NpcDotRelay(
         var textHash = NpcDotRouting.Hash(incoming.Text);
         var cipher = protector.Protect(incoming.Text);
         var now = Now;
-        await db.Database.ExecuteSqlInterpolatedAsync($"""
+        var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "NpcDotJobs" ("Id","Scope","AccountId","ThreadId","SenderId","MessageId",
                 "RouteFingerprint","TextFingerprint","TextCipher","Status","CreatedAt","ExpiresAt",
                 "NextAt","LeaseUntil","Attempts","ReplyPart")
@@ -35,8 +36,14 @@ public sealed class NpcDotRelay(
                 {now},0,0,0)
             ON CONFLICT ("Id") DO NOTHING;
             """, ct);
-        return await db.NpcDotJobs.AsNoTracking().AnyAsync(x =>
+        var accepted = await db.NpcDotJobs.AsNoTracking().AnyAsync(x =>
             x.Id == id && x.TextFingerprint == textHash && x.RouteFingerprint == route.Fingerprint, ct);
+        if (accepted && inserted == 1)
+        {
+            Trace(id, null, "enqueued");
+            if (PerformanceV2) wake.Signal();
+        }
+        return accepted;
     }
 
     public async Task<bool> RunOneAsync(CancellationToken ct)
@@ -44,6 +51,14 @@ public sealed class NpcDotRelay(
         if (!NpcDotRouting.Enabled(configuration)) return false;
         await schema.EnsureAsync(db, ct);
         var now = Now;
+        if (PerformanceV2 && wake.TakeRefresh())
+        {
+            // Hints cannot change the route, lease, error backoff or durable state.
+            // Only the personal loopback host publishes these notifications.
+            await db.NpcDotJobs.Where(x => x.Scope == "private" && x.Status == "waiting" &&
+                    x.NextAt > now && x.LeaseUntil <= now && x.LastError == null)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextAt, now), ct);
+        }
         // A remote send may have succeeded immediately before a crash. Never blindly
         // send that part again: provider-level exactly-once is not guaranteed.
         await db.NpcDotJobs.Where(x => x.Status == "sending" && x.LeaseUntil <= now)
@@ -102,7 +117,9 @@ public sealed class NpcDotRelay(
                     job.TextCipher = null;
                     job.Status = "waiting";
                     job.Attempts = 0;
-                    job.NextAt = Now + 3;
+                    job.LastError = null;
+                    job.NextAt = PerformanceV2 ? Now : Now + 3;
+                    Trace(job.Id, job.RequestId, "submitted");
                 }
             }
             else if (job.Status == "waiting")
@@ -130,11 +147,21 @@ public sealed class NpcDotRelay(
                             job.Status = "ready";
                             job.NextAt = Now;
                             job.Attempts = 0;
+                            job.LastError = null;
+                            Trace(job.Id, job.RequestId, "reply_observed");
                         }
                     }
                     else if (replyStatus is "expired" or "cancelled" || deliveryStatus is "failed" or "cancelled")
                         Finish(job, "failed", "dot_request_inactive");
-                    else { job.NextAt = Now + 5; job.Attempts = 0; }
+                    else
+                    {
+                        job.NextAt = Now + 5;
+                        job.Attempts = 0;
+                        job.LastError = null;
+                        if (PerformanceV2 && job.Scope == "private" &&
+                            configuration.GetValue("NpcDot:ProgressEnabled", true))
+                            await TrySendNoticeAsync(job, route, token, ct);
+                    }
                 }
             }
             else
@@ -160,6 +187,7 @@ public sealed class NpcDotRelay(
                     else
                     {
                         job.ReplyPart++;
+                        Trace(job.Id, job.RequestId, "zalo_part_delivered");
                         if (job.ReplyPart >= parts.Count) Finish(job, "done", null);
                         else { job.Status = "ready"; job.NextAt = Now; }
                     }
@@ -174,14 +202,82 @@ public sealed class NpcDotRelay(
             logger.LogWarning("NPC Dot job {JobId} encountered {FailureCode}", job.Id, job.LastError);
         }
 
-        await db.NpcDotJobs.Where(x => x.Id == job.Id && x.LeaseToken == token)
+        var saved = await db.NpcDotJobs.Where(x => x.Id == job.Id && x.LeaseToken == token)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, job.Status)
                 .SetProperty(x => x.TextCipher, job.TextCipher).SetProperty(x => x.ReplyCipher, job.ReplyCipher)
                 .SetProperty(x => x.RequestId, job.RequestId).SetProperty(x => x.NextAt, job.NextAt)
                 .SetProperty(x => x.Attempts, job.Attempts).SetProperty(x => x.ReplyPart, job.ReplyPart)
                 .SetProperty(x => x.LastError, job.LastError).SetProperty(x => x.LeaseUntil, 0L)
                 .SetProperty(x => x.LeaseToken, (string?)null), ct);
+        if (saved == 1 && job.Status == "done") Trace(job.Id, job.RequestId, "done");
         return true;
+    }
+
+    private void Trace(string jobId, string? requestId, string stage) =>
+        logger.LogInformation("NPC latency job={JobId} request={RequestId} stage={Stage} utc_ms={UtcMs}",
+            jobId, requestId, stage, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+
+    // Auxiliary messages are best-effort at-most-once: claim the receipt before
+    // calling Zalo. Unknown transport outcomes must not duplicate an update.
+    // Final replies retain the independent durable fenced-send path.
+    private async Task TrySendNoticeAsync(NpcDotJob job, NpcDotRoute route, string leaseToken, CancellationToken ct)
+    {
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            var noticeCt = deadline.Token;
+            var receipts = await db.Database.SqlQuery<long>($"""
+                SELECT "Sequence" AS "Value" FROM "NpcDotNotices" WHERE "JobId"={job.Id}
+                ORDER BY "Sequence" DESC LIMIT 6
+                """).ToListAsync(noticeCt);
+            if (receipts.Count >= 6) return; // one acknowledgement + at most five updates
+            long sequence;
+            string text;
+            if (receipts.Count == 0)
+            {
+                sequence = 0;
+                text = "Mình đã nhận yêu cầu, đang xử lý nhé.";
+            }
+            else
+            {
+                using var client = clients.CreateClient("NpcDotBridge");
+                using var request = Request(route, HttpMethod.Get,
+                    "api/messages/" + Uri.EscapeDataString(job.RequestId!) +
+                    "/responses?after=" + receipts.Max().ToString(System.Globalization.CultureInfo.InvariantCulture) + "&limit=1");
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, noticeCt);
+                if (!response.IsSuccessStatusCode) return;
+                var value = await ReadResponseAsync(response, noticeCt);
+                var messages = value.GetProperty("messages");
+                if (messages.GetArrayLength() == 0) return;
+                var item = messages[0];
+                if (item.GetProperty("kind").GetString() != "progress" ||
+                    item.GetProperty("request_id").GetString() != job.RequestId ||
+                    item.GetProperty("channel").GetString() != route.Channel) return;
+                sequence = item.GetProperty("sequence").GetInt64();
+                if (sequence <= receipts.Max()) return;
+                var update = item.GetProperty("text").GetString();
+                if (string.IsNullOrWhiteSpace(update)) return;
+                text = SplitReply(update)[0];
+            }
+            var claimed = await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "NpcDotNotices" ("JobId","Sequence")
+                SELECT "Id",{sequence} FROM "NpcDotJobs"
+                WHERE "Id"={job.Id} AND "Status"='waiting' AND "LeaseToken"={leaseToken}
+                    AND "LeaseUntil">{Now}
+                ON CONFLICT ("JobId","Sequence") DO NOTHING
+                """, noticeCt);
+            if (claimed != 1) return;
+            var sent = await zalo.SendNpcPrivateMessageAsync(job.AccountId, job.ThreadId, text,
+                $"npc-note:{job.Id}:{sequence}", noticeCt);
+            if (sent.Sent && !sent.Mock && !string.IsNullOrWhiteSpace(sent.MessageId))
+                Trace(job.Id, job.RequestId, sequence == 0 ? "ack_delivered" : "progress_delivered");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            logger.LogDebug("NPC auxiliary notice unavailable for job {JobId}; final delivery unaffected", job.Id);
+        }
     }
 
     private Task<bool> IsConnectedAsync(string accountId, CancellationToken ct) =>
@@ -252,7 +348,7 @@ public sealed class NpcDotRelay(
 }
 
 public sealed class NpcDotRelayWorker(
-    IServiceScopeFactory scopes, IConfiguration configuration, ILogger<NpcDotRelayWorker> logger) : BackgroundService
+    IServiceScopeFactory scopes, IConfiguration configuration, NpcDotWake wake, ILogger<NpcDotRelayWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -263,7 +359,12 @@ public sealed class NpcDotRelayWorker(
             {
                 await using var scope = scopes.CreateAsyncScope();
                 var worked = await scope.ServiceProvider.GetRequiredService<NpcDotRelay>().RunOneAsync(stoppingToken);
-                await Task.Delay(TimeSpan.FromSeconds(worked ? 1 : 4), stoppingToken);
+                if (!configuration.GetValue("NpcDot:PerformanceV2", true))
+                    await Task.Delay(TimeSpan.FromSeconds(worked ? 1 : 4), stoppingToken);
+                else if (!worked)
+                    await wake.WaitAsync(TimeSpan.FromSeconds(4), stoppingToken);
+                else
+                    await Task.Yield();
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception)
@@ -302,6 +403,11 @@ public sealed class NpcDotSchema
                 );
                 CREATE INDEX IF NOT EXISTS "IX_NpcDotJobs_Status_NextAt"
                     ON "NpcDotJobs" ("Status", "NextAt");
+                CREATE TABLE IF NOT EXISTS "NpcDotNotices" (
+                    "JobId" TEXT NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
+                    "Sequence" BIGINT NOT NULL,
+                    PRIMARY KEY ("JobId","Sequence")
+                );
                 """, ct);
             initialized = true;
         }

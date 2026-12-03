@@ -160,6 +160,14 @@ def create_app(
         authorize(request)
         return JSONResponse(await bridge.get_message(request.path_params["request_id"]))
 
+    async def changes(request: Request):
+        authorize(request)
+        query = query_parameters(request, {"after"})
+        after = query.get("after", "")
+        if len(after) > 80:
+            raise BridgeError("invalid_cursor", "Invalid change cursor.", 422)
+        return JSONResponse({"cursor": await bridge.wait_for_change(after)})
+
     def query_parameters(request, allowed):
         query = dict(request.query_params)
         if set(query) - allowed or len(query) != len(request.query_params.multi_items()):
@@ -259,6 +267,7 @@ def create_app(
             Route("/health", health),
             Route("/api/subscriptions", subscriptions),
             Route("/api/subscriptions/{subscription_id}", delete_subscription, methods=["DELETE"]),
+            Route("/api/changes", changes),
             Route("/api/messages", submit, methods=["POST"]),
             Route("/api/messages/{request_id}", get_message),
             Route("/api/messages/{request_id}/responses", response_messages),

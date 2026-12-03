@@ -31,6 +31,8 @@ def main():
     state = PostgresState(os.environ["NPC_DOT_POSTGRES_DSN"], "npc-personal-v1", settings.storage_key)
     try:
         app = create_app(settings, state=state)
+        logging.getLogger("dots_bridge.bridge").setLevel(logging.INFO)
+        logging.getLogger("dots_bridge.bridge").addHandler(logging.StreamHandler())
         original = app.router.lifespan_context
 
         async def maintain():

@@ -22,9 +22,44 @@ Python host. The new route is disabled unless configured on both Draft and Zalo 
   retries submit/poll with backoff, validates subscription/channel/request identity,
   splits long final text, and sends only to the stored original thread.
   Unknown provider send outcomes are marked uncertain, not blindly retried.
-- Does not forward ambient history, group private context, proactive pushes,
-  progress updates or arbitrary Zalo actions. Current MVP handles text and final
-  replies. Existing deterministic volleyball mutations stay in the existing bot.
+- Does not forward ambient history, group private context, proactive pushes or
+  arbitrary Zalo actions. Personal mode handles text, bounded progress updates
+  and final replies. Existing deterministic volleyball mutations stay in the
+  existing bot.
+
+## Performance V2
+
+The original Python delivery worker already sets its wake event on submit.
+Draft now signals its own worker after durable enqueue, drains due work without
+the old one-second delay, and checks for a reply immediately after submitting.
+One authenticated loopback long-poll observes a coalesced change cursor
+after committed progress/reply/cancel operations. It advances only unleased,
+non-error-backoff personal waiting jobs. No public notification endpoint is
+exposed. The original timed polling remains a restart/error fallback.
+
+Private pending requests receive one acknowledgement and up to five progress
+updates. Auxiliary notices are claimed in the additive NpcDotNotices table
+before transport; an uncertain notice is not replayed, while the final
+reply uses its original durable lease/send protocol. Notices are best effort
+and have a five-second deadline. Fast replies can skip acknowledgements.
+No group notices are enabled by this change.
+
+Optional Render Draft settings (defaults true):
+
+```text
+NpcDot__PerformanceV2=true
+NpcDot__ProgressEnabled=true
+```
+
+Set PerformanceV2=false to restore the original polling and disable notices;
+set ProgressEnabled=false to retain wake-up without auxiliary messages.
+The new table is created idempotently; no existing jobs, OAuth grants or
+subscriptions are modified. Logs tagged "NPC latency" carry job/request IDs,
+stage and UTC milliseconds, not message bodies or credentials. Stages include
+enqueued, submitted, event_accepted, reply_committed, reply_observed,
+ack_delivered, progress_delivered, zalo_part_delivered, and done.
+event_accepted measures webhook acceptance, not the start of model reasoning.
+OpenAI scheduling/reasoning latency remains outside the relay's control.
 
 ## Configuration (do not commit values)
 

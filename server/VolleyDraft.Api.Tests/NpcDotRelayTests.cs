@@ -65,6 +65,10 @@ public sealed class NpcDotRelayTests
         }
         var submits = 0;
         var sends = 0;
+        var replyReady = false;
+        var progressReady = false;
+        var wake = new NpcDotWake();
+        var sentTexts = new List<string>();
         var remote = new DelegateHandler(async request =>
         {
             Assert.Equal("personal.example", request.RequestUri!.Host);
@@ -78,8 +82,12 @@ public sealed class NpcDotRelayTests
                 Assert.Equal(64, payload.GetProperty("idempotency_key").GetString()!.Length);
                 return Json(new { request_id = "req_1", channel = "npc-personal", subscription_id = "sub_personal" });
             }
+            if (request.RequestUri!.AbsolutePath.EndsWith("/responses", StringComparison.Ordinal))
+                return Json(new { messages = progressReady && request.RequestUri.Query.Contains("after=0")
+                    ? new[] { new { sequence = 7, kind = "progress", request_id = "req_1", channel = "npc-personal", text = "Working" } }
+                    : [] });
             return Json(new { request_id = "req_1", channel = "npc-personal", subscription_id = "sub_personal",
-                reply_status = "replied", delivery_status = "accepted", reply = "PONG NPC" });
+                reply_status = replyReady ? "replied" : "pending", delivery_status = "accepted", reply = replyReady ? "PONG NPC" : null });
         });
         var transport = new DelegateHandler(async request =>
         {
@@ -87,18 +95,20 @@ public sealed class NpcDotRelayTests
             Assert.Equal("/v1/npc-private-messages", request.RequestUri!.AbsolutePath);
             var payload = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>();
             Assert.Equal("owner", payload.GetProperty("threadId").GetString());
-            Assert.Equal("PONG NPC", payload.GetProperty("message").GetString());
+            sentTexts.Add(payload.GetProperty("message").GetString()!);
             return Json(new { sent = true, mock = false, messageId = "zalo-receipt" });
         });
         using var http = new HttpClient(transport) { BaseAddress = new Uri("http://localhost:3000/") };
         var zalo = new ZaloBridgeClient(http);
         NpcDotRelay Relay(VolleyDraftDbContext db) => new(db, configuration, new ZaloCredentialProtector(configuration),
-            new Factory(remote), zalo, new NpcDotSchema(), NullLogger<NpcDotRelay>.Instance);
+            new Factory(remote), zalo, new NpcDotSchema(), wake, NullLogger<NpcDotRelay>.Instance);
         await using (var ingress = new VolleyDraftDbContext(options))
         {
             var relay = Relay(ingress);
             Assert.True(await relay.EnqueueAsync(Private, ct));
+            Assert.True(await wake.WaitAsync(TimeSpan.Zero, ct));
             Assert.True(await relay.EnqueueAsync(Private, ct));
+            Assert.False(await wake.WaitAsync(TimeSpan.Zero, ct));
             Assert.False(await relay.EnqueueAsync(Private with { Text = "different" }, ct));
             Assert.False(await relay.EnqueueAsync(Private with { SenderId = "stranger" }, ct));
             var row = await ingress.NpcDotJobs.AsNoTracking().SingleAsync(ct);
@@ -108,10 +118,25 @@ public sealed class NpcDotRelayTests
         await using (var worker = new VolleyDraftDbContext(options))
         {
             Assert.True(await Relay(worker).RunOneAsync(ct));
-            await worker.NpcDotJobs.ExecuteUpdateAsync(s => s.SetProperty(x => x.NextAt, 0L), ct);
+            Assert.True(await Relay(worker).RunOneAsync(ct)); // immediate pending check and acknowledgement
+            Assert.Single(sentTexts);
+            // The durable due time is in the future; a notification must bypass
+            // that delay without changing the job identity or lease.
+            var future = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60;
+            await worker.NpcDotJobs.ExecuteUpdateAsync(s => s.SetProperty(x => x.NextAt, future), ct);
+            Assert.False(await Relay(worker).RunOneAsync(ct));
+            progressReady = true;
+            wake.Signal(replyChanged: true);
+            Assert.True(await Relay(worker).RunOneAsync(ct));
+            Assert.Equal(2, sentTexts.Count);
+            wake.Signal(replyChanged: true);
+            Assert.True(await Relay(worker).RunOneAsync(ct));
+            Assert.Equal(2, sentTexts.Count); // duplicate hint does not duplicate progress
         }
         await using (var worker = new VolleyDraftDbContext(options))
         {
+            replyReady = true;
+            wake.Signal(replyChanged: true);
             Assert.True(await Relay(worker).RunOneAsync(ct));
             Assert.True(await Relay(worker).RunOneAsync(ct));
             var row = await worker.NpcDotJobs.AsNoTracking().SingleAsync(ct);
@@ -121,7 +146,20 @@ public sealed class NpcDotRelayTests
             Assert.False(await Relay(worker).RunOneAsync(ct));
         }
         Assert.Equal(1, submits);
-        Assert.Equal(1, sends);
+        Assert.Equal(3, sends);
+        Assert.Equal(new[] { "Mình đã nhận yêu cầu, đang xử lý nhé.", "Working", "PONG NPC" }, sentTexts);
+    }
+
+    [Fact]
+    public async Task Wake_coalesces_and_preserves_reply_hint()
+    {
+        var wake = new NpcDotWake();
+        wake.Signal();
+        wake.Signal(replyChanged: true);
+        Assert.True(await wake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+        Assert.False(await wake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+        Assert.True(wake.TakeRefresh());
+        Assert.False(wake.TakeRefresh());
     }
 
     [Fact]
