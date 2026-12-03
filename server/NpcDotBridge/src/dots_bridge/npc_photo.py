@@ -1,4 +1,4 @@
-"""Read a photo from the original private Zalo message, not an arbitrary URL."""
+"""Read a photo from the original authorized Zalo message, not an arbitrary URL."""
 import asyncio
 import re
 from urllib.parse import urlsplit

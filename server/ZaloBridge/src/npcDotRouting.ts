@@ -143,10 +143,21 @@ export function selectNpcDotEvent(
     }
     scope = "private";
   } else if (candidate.kind === "group") {
-    if (typeof content !== "string") return null;
-    const adminCommand = config.dynamicAccess && config.groupPilotEnabled && senderId === config.ownerId
+    if (typeof content === "string") text = content.trim();
+    else {
+      if (!config.dynamicAccess || !config.strictGroup || candidate.msgType !== "chat.photo" ||
+          !content || typeof content !== "object" || Array.isArray(content)) return null;
+      const photo = content as Record<string, unknown>;
+      const caption = [photo.title, photo.description, photo.caption].filter((v): v is string => typeof v === "string" && !!v.trim())
+        .map(v => v.trim()).filter((v,i,a) => a.indexOf(v) === i).join("\n");
+      // Only explicitly addressed photos enter the group AI lane, never ambient media.
+      if (!(candidate.mentionedBot || candidate.repliesToBot || naturalInvocation(caption) || /^\/(?:dot|npc)\s+/iu.test(caption))) return null;
+      imageUrl = [photo.href, photo.thumb].find(isNpcPhotoUrl);
+      text = caption || "Phân tích nội dung ảnh mình vừa gửi.";
+      if (!imageUrl) text += "\n[Ảnh Zalo không khả dụng. Không suy đoán nội dung ảnh.]";
+    }
+    const adminCommand = !imageUrl && typeof content === "string" && config.dynamicAccess && config.groupPilotEnabled && senderId === config.ownerId
       ? groupAdminCommand(content, candidate) : null;
-    text = content.trim();
     const pilot = config.dynamicAccess && config.groupPilotEnabled && /^\/npc ping$/iu.test(text);
     if (adminCommand) {
       text = adminCommand;

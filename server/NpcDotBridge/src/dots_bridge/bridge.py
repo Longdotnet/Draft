@@ -39,6 +39,7 @@ from .webhooks import post_webhook, signed_body, signing_key, validate_url
 
 logger = logging.getLogger(__name__)
 NPC_IMAGE_HOSTS = {"upload.wikimedia.org", "images.unsplash.com", "i.imgur.com", "raw.githubusercontent.com", "cdn.openai.com", "images.ctfassets.net"}
+NPC_GIF_HOSTS = {"media.giphy.com", "media0.giphy.com", "media1.giphy.com", "media2.giphy.com", "media3.giphy.com", "media4.giphy.com", "media.tenor.com"}
 NPC_IMAGE_MAX_BASE64 = 240000
 
 
@@ -352,8 +353,10 @@ class DotsBridge:
             role = message.metadata.get("actor_role")
             if (message.channel != "npc-group" or message.metadata.get("source") != "zalo-group"
                     or not isinstance(scope, str) or not re.fullmatch(r"[a-f0-9]{64}", scope)
-                    or role not in ("super_admin", "admin", "member") or "image_url" in message.metadata):
-                raise BridgeError("group_input_not_allowed", "Expected an authorized group text request.", 403)
+                    or role not in ("super_admin", "admin", "member")):
+                raise BridgeError("group_input_not_allowed", "Expected an authorized group request.", 403)
+            if "image_url" in message.metadata and not valid_photo_url(message.metadata["image_url"]):
+                raise BridgeError("invalid_photo", "Unsupported Zalo photo origin.", 422)
             previous_id = message.metadata.get("previous_request_id")
             if previous_id is not None and (not isinstance(previous_id, str) or not re.fullmatch(r"req_[a-f0-9]{32}", previous_id)
                     or not isinstance(message.metadata.get("actor_scope"), str)
@@ -424,6 +427,11 @@ class DotsBridge:
             # Send capability facts rather than repeating long behavioral
             # instructions in every event. The MCP server owns those rules.
             event_metadata = {**message.metadata, "native_stickers": True}
+            event_metadata.update(native_mentions="reply_with_mentions", native_images="reply_with_image")
+            if "image_url" in event_metadata:
+                event_metadata.pop("image_url")
+                event_metadata["has_image"] = True
+                event_text += "\n\n[Ảnh đính kèm từ Zalo: gọi get_message với request_id của event để xem ảnh thật trước khi trả lời.]"
             if self.poll_action is not None and message.metadata.get("actor_role") in ("admin", "super_admin"):
                 event_metadata["native_poll_tool"] = "create_poll"
         event = {
@@ -506,7 +514,7 @@ class DotsBridge:
         return await self.poll_action(request_id, question, options, allow_multi_choices)
 
     async def reply_to_app(self, request_id: str, text: str) -> dict:
-        if not isinstance(text, str) or not text.strip() or len(text) > 64000:
+        if not isinstance(text, str) or not text.strip() or len(text) > 64000 or "\0" in text:
             raise BridgeError("invalid_reply", "Reply must contain 1–64000 characters.", 422)
         if isinstance(request_id, str) and re.fullmatch(r"req_[a-f0-9]{32}", request_id):
             logger.info("NPC latency request=%s stage=reply_tool_entered utc_ms=%d", request_id, int(time.time() * 1000))
@@ -515,18 +523,20 @@ class DotsBridge:
     async def reply_with_image(self, request_id: str, caption: str, *, text: str = "",
                                image_url: str | None = None, image_base64: str | None = None,
                                content_type: str | None = None) -> dict:
-        """Persist one private Zalo image reply using the existing durable final-reply fence."""
+        """Persist one request-bound Zalo image reply using the durable final-reply fence."""
         request = await self.get_message(request_id)
-        if request["channel"] != "npc-personal" or request["metadata"].get("source") != "zalo-private":
-            raise BridgeError("image_route_not_allowed", "Image replies require a private NPC Zalo request.", 403)
+        group = self.settings.group_only and request["channel"] == "npc-group" and request["metadata"].get("source") == "zalo-group"
+        private = not self.settings.group_only and request["channel"] == "npc-personal" and request["metadata"].get("source") == "zalo-private"
+        if not (group or private):
+            raise BridgeError("image_route_not_allowed", "Image replies require an authorized NPC Zalo request.", 403)
         if bool(image_url) == bool(image_base64):
             raise BridgeError("invalid_image", "Provide exactly one image_url or image_base64.", 422)
-        if not caption.strip() or len(caption) > 180 or any(c in caption for c in "]\r\n") or len(text) > 4000:
+        if not caption.strip() or len(caption) > 180 or any(c in caption for c in "]\r\n\0") or len(text) > 4000 or "\0" in text:
             raise BridgeError("invalid_image", "Use a single-line caption (1–180 characters) and up to 4000 text characters.", 422)
         if image_url:
             try:
                 url = urlsplit(image_url)
-                allowed = (url.scheme == "https" and url.hostname in NPC_IMAGE_HOSTS and not url.username
+                allowed = (url.scheme == "https" and (url.hostname in NPC_IMAGE_HOSTS or group and url.hostname in NPC_GIF_HOSTS) and not url.username
                            and not url.password and url.port in (None, 443) and len(image_url) <= 1500
                            and not re.search(r"[\s()]", image_url))
                 if url.hostname == "images.ctfassets.net":
@@ -537,14 +547,16 @@ class DotsBridge:
                 raise BridgeError("invalid_image", "Use a direct HTTPS image URL from a supported public image origin.", 422)
             source = image_url
         else:
-            if content_type not in {"image/png", "image/jpeg", "image/webp"} or not image_base64 or len(image_base64) > NPC_IMAGE_MAX_BASE64:
-                raise BridgeError("invalid_image", "Provide PNG/JPEG/WebP base64 up to 240000 characters.", 422)
+            allowed_types = {"image/png", "image/jpeg", "image/webp"} | ({"image/gif"} if group else set())
+            if content_type not in allowed_types or not image_base64 or len(image_base64) > NPC_IMAGE_MAX_BASE64:
+                raise BridgeError("invalid_image", "Provide a supported image type and base64 up to 240000 characters.", 422)
             try:
                 raw = base64.b64decode(image_base64, validate=True)
                 valid = base64.b64encode(raw).decode("ascii") == image_base64 and (
                     (content_type == "image/png" and raw.startswith(b"\x89PNG\r\n\x1a\n")) or
                     (content_type == "image/jpeg" and raw.startswith(b"\xff\xd8\xff")) or
-                    (content_type == "image/webp" and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+                    (content_type == "image/webp" and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") or
+                    (content_type == "image/gif" and group and raw[:6] in (b"GIF87a", b"GIF89a"))
                 )
             except (ValueError, binascii.Error):
                 valid = False
@@ -552,6 +564,22 @@ class DotsBridge:
                 raise BridgeError("invalid_image", "Image bytes do not match the declared format.", 422)
             source = f"data:{content_type};base64,{image_base64}"
         result = await self._save_final_reply(request_id, f"{text.rstrip()}\n![{caption.strip()}]({source})".lstrip("\n"))
+        return {"request_id": result["request_id"], "replied_at": result["replied_at"], "status": "queued_for_zalo_delivery"}
+
+    async def reply_with_mentions(self, request_id: str, names: list[str], text: str) -> dict:
+        request = await self.get_message(request_id)
+        meta = request["metadata"]
+        if not self.settings.group_only or request["channel"] != "npc-group" or meta.get("source") != "zalo-group":
+            raise BridgeError("mention_route_not_allowed", "Mentions require an authorized group request.", 403)
+        if not 1 <= len(names) <= 10 or any(not isinstance(n, str) or not n.strip() or len(n) > 100 or any(ord(c) < 32 for c in n) for n in names):
+            raise BridgeError("invalid_mentions", "Provide 1–10 member names.", 422)
+        names = [n.strip() for n in names]
+        if any(n.casefold() == "@all" for n in names) and (len(names) != 1 or meta.get("actor_role") not in ("super_admin", "admin")):
+            raise BridgeError("mention_forbidden", "Only group admins may explicitly request @all alone.", 403)
+        if not text.strip() or len(text) > 1000 or "\0" in text:
+            raise BridgeError("invalid_mentions", "Provide 1–1000 characters of message text.", 422)
+        payload = json.dumps({"Text": text.strip(), "Names": names}, ensure_ascii=False, separators=(",", ":"))
+        result = await self._save_final_reply(request_id, "\0npc-mentions:" + payload)
         return {"request_id": result["request_id"], "replied_at": result["replied_at"], "status": "queued_for_zalo_delivery"}
 
     async def _save_final_reply(self, request_id: str, text: str) -> dict:

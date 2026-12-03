@@ -18,6 +18,7 @@ import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
 import { consumesNpcCandidate, isNpcPrivateTarget, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
 import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
 import { createNpcPollWithApi, npcPollMemberIds, type NpcPollInput } from "./npcPoll.js";
+import { buildNpcMentions, type NpcRichReply } from "./npcRichReply.js";
 import type {
   BridgeBoardPage,
   BridgeGroup,
@@ -77,6 +78,7 @@ type BridgeSendResult = {
   mock: boolean;
   messageId: string | null;
   imageDelivered?: boolean;
+  mentionDelivered?: boolean;
 };
 
 type MinimalZaloApi = AvatarProfileApi & {
@@ -892,6 +894,60 @@ export async function createNpcGroupPoll(accountId: string, groupId: string, act
     if (activeListeners.get(accountId) !== listener) throw new Error("Native poll listener changed");
     return createNpcPollWithApi(api, groupId, poll);
   }, "npc.poll.create");
+}
+
+export async function sendNpcRichGroupMessage(request: NpcRichReply): Promise<BridgeSendResult> {
+  const {accountId,groupId,actorId,deadlineUnixSeconds,imageSource,mentionNames,allowAll}=request;
+  const listener=activeListeners.get(accountId);
+  if (mockMode || !listener?.api || Date.now()>=deadlineUnixSeconds*1000) throw new Error("NPC group rich reply unavailable");
+  const api=listener.api;
+  // Read methods already have provider traffic governance. Do not acquire the
+  // mutation lock until directory resolution/download have completed.
+  const group=(await api.getGroupInfo([groupId])).gridInfoMap?.[groupId];
+  if (!group) throw new Error("NPC group information unavailable");
+  const ids=npcPollMemberIds(group);
+  const ownId=normalizeMemberId(api.getOwnId());
+  const expected=Number(group.totalMember??0);
+  let members=membersFromCurrentList(group.currentMems);
+  const needsDirectory=!!mentionNames && mentionNames.some(n=>n.trim().toLowerCase()!=="@all" && n.trim().toLowerCase()!=="@self");
+  if ((!ids.has(actorId) || needsDirectory) && (expected>ids.size+(ids.has(ownId)?0:1) || Number(group.hasMoreMember??0)>0)) {
+    try {
+      const linked=await getMembersFromGroupLink(api,groupId);
+      for(const member of linked.members) ids.add(member.zaloUserId);
+      members=[...new Map([...members,...linked.members].map(m=>[m.zaloUserId,m])).values()];
+    } catch { /* Incomplete directory must fail closed below. */ }
+  }
+  if (!ids.has(actorId)) throw new Error("NPC group actor membership unverified");
+  let message=request.message;
+  let mentions: BridgeMention[] | undefined;
+  let attachment: Awaited<ReturnType<typeof loadNpcDotImage>> | undefined;
+  if (mentionNames) {
+    // No full directory needed for @all; self resolution uses the original actor.
+    const targets=needsDirectory ? [...ids].filter(id=>id!==ownId) : [actorId];
+    if (!mentionNames.every(n=>n.trim().toLowerCase()==="@all")) members=await resolveMembers(api,targets,
+      members.filter(m=>m.displayName.trim() && !/^Zalo \d+$/u.test(m.displayName)));
+    const complete=expected>0 && ids.size+(ids.has(ownId)?0:1)>=expected && members.every(m=>!/^Zalo \d+$/u.test(m.displayName));
+    const plan=buildNpcMentions(mentionNames,message,members,actorId,ownId,complete,allowAll);
+    if (plan) {message=plan.message;mentions=plan.mentions;}
+    else message="Không thể tag: tên thành viên chưa xác định, trùng tên hoặc không có quyền. Hãy cung cấp đúng tên hiển thị.";
+  }
+  if (imageSource) {
+    try {attachment=await loadNpcDotImage(imageSource,fetch,true);}
+    catch {message="Không thể gửi ảnh đính kèm: ảnh không khả dụng hoặc không được hỗ trợ.";}
+  }
+  return zaloProviderTrafficGovernor.runWithAccount(accountId,async()=>{
+    if (activeListeners.get(accountId)!==listener || Date.now()>=deadlineUnixSeconds*1000) throw new Error("NPC rich reply expired or listener changed");
+    return sendNpcRichGroupMessageWithApi(api,groupId,message,mentions,attachment,!!imageSource,!!mentionNames);
+  },"message.send");
+}
+
+export async function sendNpcRichGroupMessageWithApi(api: Pick<MinimalZaloApi,"sendMessage">, groupId: string,
+  message: string, mentions: BridgeMention[] | undefined, attachment: Awaited<ReturnType<typeof loadNpcDotImage>> | undefined,
+  requestedImage: boolean, requestedMentions: boolean): Promise<BridgeSendResult> {
+  const sent=await api.sendMessage({msg:message,mentions,attachments:attachment?[attachment]:undefined},groupId,ThreadType.Group);
+  const messageId=normalizeId(attachment?sent.attachment?.[0]?.msgId:sent.message?.msgId)||null;
+  return {sent:true,mock:false,messageId,...(requestedImage?{imageDelivered:!!attachment&&!!messageId}:{}),
+    ...(requestedMentions?{mentionDelivered:!!mentions?.length&&!!messageId}:{})};
 }
 
 export async function sendGroupMessage(request: SendGroupMessageRequest) {

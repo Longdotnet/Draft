@@ -24,7 +24,8 @@ public sealed class NpcDotRelay(
         if (incoming.AdminCommand && (incoming.Scope != "group" || incoming.ImageUrl is not null ||
             !NpcDotRouting.IsOwner(configuration, incoming.AccountId, incoming.SenderId) ||
             !NpcDotAccess.IsCommand(incoming.Text))) return false;
-        if (incoming.ImageUrl is not null && (incoming.Scope != "private" || !NpcDotRouting.ValidImageUrl(incoming.ImageUrl))) return false;
+        if (incoming.ImageUrl is not null && (!NpcDotRouting.ValidImageUrl(incoming.ImageUrl) ||
+            (incoming.Scope != "private" && !(incoming.Scope == "group" && NpcDotRouting.GroupOnly(configuration))))) return false;
         // DM management remains local. Do not retain old personal photo URLs
         // or conversation text in newly created group-only jobs.
         if (incoming.Scope == "private" && NpcDotRouting.GroupOnly(configuration) &&
@@ -175,7 +176,7 @@ public sealed class NpcDotRelay(
                     ReadyFailure(job, "dot_group_deadline", "NPC chưa nhận được phản hồi từ Dot nhóm. Mình không chuyển sang AI khác.");
                 else
                 {
-                var photo = job.Scope == "private" && stored.StartsWith("\0npc-photo:", StringComparison.Ordinal)
+                var photo = (job.Scope == "private" || NpcDotRouting.GroupOnly(configuration)) && stored.StartsWith("\0npc-photo:", StringComparison.Ordinal)
                     ? JsonSerializer.Deserialize<PhotoInput>(stored[11..]) : null;
                 var follow = job.Scope == "group" && stored.StartsWith("\0npc-follow:", StringComparison.Ordinal)
                     ? JsonSerializer.Deserialize<FollowInput>(stored[12..]) : null;
@@ -251,7 +252,7 @@ public sealed class NpcDotRelay(
                     else if (replyStatus == "replied")
                     {
                         var reply = value.GetProperty("reply").GetString();
-                        if (string.IsNullOrWhiteSpace(reply) || reply.Length > (job.Scope == "private" ? 250000 : 64000))
+                        if (string.IsNullOrWhiteSpace(reply) || reply.Length > (job.Scope == "private" || NpcDotRouting.GroupOnly(configuration) ? 250000 : 64000))
                             Finish(job, "failed", "invalid_reply");
                         else
                         {
@@ -289,7 +290,7 @@ public sealed class NpcDotRelay(
             else
             {
                 var reply = protector.Unprotect(job.ReplyCipher!);
-                var parts = SplitNpcReply(reply, job.Scope == "private");
+                var parts = SplitNpcReply(reply, job.Scope == "private", job.Scope == "group" && NpcDotRouting.GroupOnly(configuration));
                 if (job.ReplyPart >= parts.Count) Finish(job, "done", job.LastError);
                 else
                 {
@@ -312,6 +313,12 @@ public sealed class NpcDotRelay(
                         sent = await zalo.SendNpcStickerAsync(job.Scope, job.AccountId, job.ThreadId,
                             part.StickerReaction, credentials.RootElement, idempotency, ct);
                     }
+                    else if (job.Scope == "group" && NpcDotRouting.GroupOnly(configuration) && (part.ImageSource is not null || part.MentionNames is not null))
+                    {
+                        sent = await zalo.SendNpcRichGroupMessageAsync(job.AccountId, job.ThreadId, job.SenderId,
+                            part.Text, idempotency, part.ImageSource, part.MentionNames,
+                            access!.Role is "super_admin" or "admin", job.CreatedAt + GroupDeadlineSeconds, job.MessageId, ct);
+                    }
                     else sent = job.Scope == "private"
                         ? await zalo.SendNpcPrivateMessageAsync(job.AccountId, job.ThreadId, part.Text, idempotency, ct, part.ImageSource)
                         : await zalo.SendNpcGroupMessageAsync(job.AccountId, job.ThreadId, part.Text, idempotency, job.MessageId);
@@ -324,6 +331,10 @@ public sealed class NpcDotRelay(
                         if (part.StickerReaction is not null) Trace(job.Id, job.RequestId, "zalo_sticker_delivered");
                         if (part.ImageSource is not null)
                             Trace(job.Id, job.RequestId, sent.ImageDelivered == true ? "zalo_image_delivered" : "zalo_image_fallback_or_unverified");
+                        if (part.MentionNames is not null)
+                            Trace(job.Id, job.RequestId, sent.MentionDelivered == true ? "zalo_mention_delivered" : "zalo_mention_rejected");
+                        if (job.Scope == "group" && (part.ImageSource is not null && sent.ImageDelivered != true ||
+                            part.MentionNames is not null && sent.MentionDelivered != true)) job.LastError = "rich_reply_not_delivered";
                         if (job.ReplyPart >= parts.Count) Finish(job, "done", job.LastError);
                         else { job.Status = "ready"; job.NextAt = Now; }
                     }
@@ -517,7 +528,7 @@ public sealed class NpcDotRelay(
         job.TextCipher = job.ReplyCipher = null;
     }
 
-    internal sealed record NpcReplyPart(string Text, string? ImageSource = null, string? StickerReaction = null);
+    internal sealed record NpcReplyPart(string Text, string? ImageSource = null, string? StickerReaction = null, string[]? MentionNames = null);
     private sealed record PhotoInput(string Text, string ImageUrl);
     private sealed record FollowInput(string Text, string PreviousRequestId);
 
@@ -525,32 +536,47 @@ public sealed class NpcDotRelay(
         string scope, string jobId, IConfiguration configuration, DateTimeOffset now)
     {
         // Model choice (including explicitly opting out) wins over inference.
-        if (reply.Contains("[sticker:", StringComparison.Ordinal)) return reply;
+        if (reply.Contains("[sticker:", StringComparison.Ordinal) || reply.StartsWith("\0npc-mentions:", StringComparison.Ordinal)) return reply;
         return ZaloStickerPolicy.TryPlanNpc(accountId, threadId, scope, reply, jobId, configuration, now, out var reaction)
             ? reply + "\n[sticker:" + ZaloStickerPolicy.ToWireValue(reaction) + "]"
             : reply;
     }
 
-    internal static IReadOnlyList<NpcReplyPart> SplitNpcReply(string text, bool privateChat)
+    internal static IReadOnlyList<NpcReplyPart> SplitNpcReply(string text, bool privateChat, bool groupRich = false)
     {
+        if (groupRich && text.StartsWith("\0npc-mentions:", StringComparison.Ordinal))
+        {
+            try
+            {
+                var payload = JsonSerializer.Deserialize<MentionInput>(text[14..]);
+                if (payload is not null && payload.Names is { Length: >= 1 and <= 10 } &&
+                    payload.Names.All(n => !string.IsNullOrWhiteSpace(n) && n.Length <= 100 && !n.Any(char.IsControl)) &&
+                    !string.IsNullOrWhiteSpace(payload.Text) && payload.Text.Length <= 1000 && !payload.Text.Contains('\0'))
+                    return [new NpcReplyPart(payload.Text, MentionNames: payload.Names)];
+            }
+            catch (JsonException) { }
+            return [new NpcReplyPart("Không thể thực hiện tag: yêu cầu không hợp lệ.")];
+        }
         // Native sticker is a separate, durable send part, not an emoji or image URL.
         var matches = Regex.Matches(text, @"(?m)^[ \t]*\[sticker:(?<reaction>laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye|none)\][ \t]*\r?$");
         if (matches.Count == 0)
-            return privateChat ? SplitPrivateReply(text) : SplitReply(text).Select(value => new NpcReplyPart(value)).ToArray();
+            return privateChat || groupRich ? SplitPrivateReply(text, groupRich) : SplitReply(text).Select(value => new NpcReplyPart(value)).ToArray();
         // Strip all valid markers but send at most one sticker, after the text/photo.
         var cleaned = Regex.Replace(text, @"(?m)^[ \t]*\[sticker:(?:laugh|cheer|love|wow|sad|sorry|facepalm|good_job|bye|none)\][ \t]*\r?$", "");
-        var parts = (privateChat ? SplitPrivateReply(cleaned) : SplitReply(cleaned).Select(value => new NpcReplyPart(value)).ToArray()).ToList();
+        var parts = (privateChat || groupRich ? SplitPrivateReply(cleaned, groupRich) : SplitReply(cleaned).Select(value => new NpcReplyPart(value)).ToArray()).ToList();
         if (!matches.Any(m => m.Groups["reaction"].Value == "none"))
             parts.Add(new NpcReplyPart("", StickerReaction: matches[0].Groups["reaction"].Value));
         return parts;
     }
+    private sealed record MentionInput(string Text, string[] Names);
 
     // Keep the encrypted durable reply, including the explicit MCP image tool. An image on its
     // own line becomes a separate private send part, with the usual delivery fence.
-    internal static IReadOnlyList<NpcReplyPart> SplitPrivateReply(string text)
+    internal static IReadOnlyList<NpcReplyPart> SplitPrivateReply(string text, bool groupRich = false)
     {
         var matches = Regex.Matches(text,
-            @"(?m)^[ \t]*!\[(?<alt>[^\]\r\n]{0,180})\]\((?<src>https://[^\s()]{1,1500}|data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]{1,240000})\)[ \t]*\r?$");
+            @"(?m)^[ \t]*!\[(?<alt>[^\]\r\n]{0,180})\]\((?<src>https://[^\s()]{1,1500}|data:image/(?:png|jpeg|webp" +
+            (groupRich ? "|gif" : "") + @");base64,[A-Za-z0-9+/=]{1,240000})\)[ \t]*\r?$");
         var parts = new List<NpcReplyPart>();
         var start = 0;
         var images = 0;

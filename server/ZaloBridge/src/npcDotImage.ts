@@ -4,13 +4,15 @@ import { imageSize } from "image-size";
 // Do not use the generic configured-image downloader for model-provided URLs.
 const imageHosts = new Set(["upload.wikimedia.org", "images.unsplash.com", "i.imgur.com", "raw.githubusercontent.com", "cdn.openai.com", "images.ctfassets.net"]);
 const maxImageBytes = 5 * 1024 * 1024;
-const inlinePattern = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
+const inlinePattern = /^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/;
+const gifHosts = new Set(["media.giphy.com", "media0.giphy.com", "media1.giphy.com", "media2.giphy.com", "media3.giphy.com", "media4.giphy.com", "media.tenor.com"]);
 
-export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fetch) {
+export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fetch, allowGif = false) {
   let data: Buffer;
   let contentType: string;
   const inline = inlinePattern.exec(source);
   if (inline?.[1] && inline[2]) {
+    if (inline[1] === "gif" && !allowGif) throw new Error("NPC GIF not allowed on this route");
     const encoded = inline[2];
     if (encoded.length > 240000 || encoded.length % 4 !== 0) throw new Error("Invalid NPC inline image size");
     data = Buffer.from(encoded, "base64");
@@ -19,13 +21,14 @@ export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fe
   } else {
     if (source.length > 1500) throw new Error("Invalid NPC image URL size");
     const url = new URL(source);
-    if (url.protocol !== "https:" || url.username || url.password || url.port || !imageHosts.has(url.hostname))
+    if (url.protocol !== "https:" || url.username || url.password || url.port || !(imageHosts.has(url.hostname) || allowGif && gifHosts.has(url.hostname)))
       throw new Error("NPC image origin not allowed");
     if (url.hostname === "images.ctfassets.net" && !url.pathname.startsWith("/kftzwdyauwt9/"))
       throw new Error("NPC image origin not allowed");
     const response = await fetcher(url, { redirect: "error", signal: AbortSignal.timeout(15000) });
     contentType = ((response.headers.get("content-type") ?? "").split(";")[0] ?? "").trim().toLowerCase();
-    if (!response.ok || !response.body || !["image/png", "image/jpeg", "image/webp"].includes(contentType) ||
+    const allowedTypes = allowGif ? ["image/png", "image/jpeg", "image/webp", "image/gif"] : ["image/png", "image/jpeg", "image/webp"];
+    if (!response.ok || !response.body || !allowedTypes.includes(contentType) ||
         Number(response.headers.get("content-length")) > maxImageBytes) {
       await response.body?.cancel();
       throw new Error("Invalid NPC image response");
@@ -51,7 +54,7 @@ export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fe
   try { dimensions = imageSize(data); }
   catch { throw new Error("NPC image content does not match its type"); }
   const extension = dimensions.type;
-  if ((extension !== "png" && extension !== "jpg" && extension !== "webp") ||
+  if ((extension !== "png" && extension !== "jpg" && extension !== "webp" && !(allowGif && extension === "gif")) ||
       contentType !== (extension === "jpg" ? "image/jpeg" : `image/${extension}`))
     throw new Error("NPC image content does not match its type");
   const { width, height } = dimensions;

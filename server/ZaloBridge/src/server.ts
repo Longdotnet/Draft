@@ -26,6 +26,7 @@ import { sendGroupSticker } from "./stickerGateway.js";
 import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
 import { isNpcPrivateTarget } from "./npcDotRouting.js";
 import { normalizeNpcPoll } from "./npcPoll.js";
+import { normalizeNpcRichReply } from "./npcRichReply.js";
 import {
   drainWebhookDeliveries,
   getWebhookDeliveryStats,
@@ -48,6 +49,7 @@ import {
   getUserProfiles,
   sendGroupMessage,
   sendNpcPrivateMessage,
+  sendNpcRichGroupMessage,
   sendGroupVideo,
   undoGroupMessage,
   startListener,
@@ -64,6 +66,7 @@ const internalKey = configuredInternalKey || "development-zalo-bridge-key";
 const apiKeepAliveConfiguration = getApiKeepAliveConfiguration();
 const outboundMessageIdempotency = new ScopedOutboundIdempotency<Awaited<ReturnType<typeof sendGroupMessage>>>();
 const outboundNpcPrivateIdempotency = new ScopedOutboundIdempotency<Awaited<ReturnType<typeof sendNpcPrivateMessage>>>();
+const outboundNpcRichIdempotency = new ScopedOutboundIdempotency<Awaited<ReturnType<typeof sendNpcRichGroupMessage>>>();
 const outboundVideoIdempotency = new ScopedOutboundIdempotency<Awaited<ReturnType<typeof sendGroupVideo>>>();
 const outboundStickerIdempotency = new ScopedOutboundIdempotency<Awaited<ReturnType<typeof sendGroupSticker>>>();
 const listenerLifecycle = new KeyedSerialExecutor();
@@ -354,6 +357,14 @@ app.post("/v1/npc-private-messages", async (request, response) => {
     () => zaloProviderTrafficGovernor.runWithAccount(accountId,
       () => sendNpcPrivateMessage(accountId, threadId, message, imageSource, imageCaption), "message.send"),
   ));
+});
+
+app.post("/v1/npc-group-rich-messages", async (request,response)=>{
+  const rich=normalizeNpcRichReply(request.body);
+  if (!rich) {response.status(400).json({error:"Invalid NPC rich reply"});return;}
+  response.json(await outboundNpcRichIdempotency.run(
+    {accountId:rich.accountId,groupId:rich.groupId,idempotencyKey:rich.idempotencyKey},rich,
+    ()=>sendNpcRichGroupMessage(rich)));
 });
 
 app.post("/v1/npc-group-polls", async (request, response) => {

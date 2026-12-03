@@ -105,3 +105,45 @@ async def test_concurrent_workers_cannot_clear_another_workers_enqueue_signal(tm
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await bridge.close()
+
+
+async def test_group_rich_replies_are_request_bound_and_admin_all_is_fenced(tmp_path):
+    import json
+    events=[]
+    async def callback(url,body,headers):
+        payload=json.loads(body)
+        if payload.get("type")=="verification": return httpx.Response(200,json={"challenge":payload["challenge"]})
+        events.append(payload["data"])
+        return httpx.Response(202)
+    settings=Settings(owner_key="o"*32,api_key="a"*32,storage_key=Fernet.generate_key().decode(),db_path=tmp_path/"rich.db",group_only=True)
+    bridge=DotsBridge(settings,webhook_post=callback)
+    meta={"source":"zalo-group","group_scope":"a"*64,"actor_role":"super_admin","actor_scope":"b"*64}
+    try:
+        await bridge.subscribe(subscription_params(channel="npc-group"),bridge.owner_user_id)
+        url="https://photo.talk.zdn.vn/photo.jpg?token=test"
+        photo=await bridge.send_message("NPC ơi đọc ảnh",channel="npc-group",metadata={**meta,"image_url":url})
+        await bridge.process_next()
+        assert events[-1]["metadata"]["has_image"] is True
+        assert "image_url" not in events[-1]["metadata"]
+        assert (await bridge.get_message(photo["request_id"]))["metadata"]["image_url"]==url
+        with pytest.raises(BridgeError,match="Unsupported Zalo photo"):
+            await bridge.send_message("image",channel="npc-group",metadata={**meta,"image_url":"https://127.0.0.1/x"})
+        image=await bridge.reply_with_image(photo["request_id"],"Ảnh",image_url="https://upload.wikimedia.org/example.png")
+        assert image["status"]=="queued_for_zalo_delivery"
+        gif=await bridge.send_message("gửi GIF",channel="npc-group",metadata=meta)
+        assert (await bridge.reply_with_image(gif["request_id"],"GIF",image_base64="R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",content_type="image/gif"))["status"]=="queued_for_zalo_delivery"
+        member=await bridge.send_message("tag Pin",channel="npc-group",metadata={**meta,"actor_role":"member","actor_scope":"c"*64})
+        with pytest.raises(BridgeError,match="Only group admins"):
+            await bridge.reply_with_mentions(member["request_id"],["@all"],"hello")
+        first=await bridge.reply_with_mentions(member["request_id"],["Pin"],"hello")
+        assert first==await bridge.reply_with_mentions(member["request_id"],["Pin"],"hello")
+        stored=(await bridge.get_message(member["request_id"]))["reply"]
+        assert json.loads(stored[14:])=={"Text":"hello","Names":["Pin"]}
+        with pytest.raises(BridgeError):
+            await bridge.reply_with_mentions(member["request_id"],["Long"],"hello")
+        admin=await bridge.send_message("tag all",channel="npc-group",metadata=meta)
+        with pytest.raises(BridgeError):
+            await bridge.reply_to_app(admin["request_id"],"\0npc-mentions:{}")
+        assert (await bridge.reply_with_mentions(admin["request_id"],["@all"],"hello"))["status"]=="queued_for_zalo_delivery"
+    finally:
+        await bridge.close()

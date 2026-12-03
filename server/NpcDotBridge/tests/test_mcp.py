@@ -47,6 +47,10 @@ class Backend:
         self.calls.append(("image", request_id, caption, kwargs))
         return {"request_id": request_id, "status": "queued_for_zalo_delivery"}
 
+    async def reply_with_mentions(self, request_id, names, text):
+        self.calls.append(("mentions", request_id, names, text))
+        return {"request_id": request_id, "status": "queued_for_zalo_delivery"}
+
     async def send_to_app(self, text, *, channel="default", metadata=None, idempotency_key):
         self.calls.append(("send", text, channel, metadata, idempotency_key))
         payload = {"text": text, "channel": channel, "metadata": metadata or {}}
@@ -100,13 +104,31 @@ async def rpc_client(backend: Backend, *, auth=None, token=None):
 
 
 @pytest.mark.asyncio
-async def test_get_message_returns_native_image_and_original_caption(monkeypatch):
+async def test_group_native_mention_tool_is_registered_and_request_bound():
+    from types import SimpleNamespace
     backend = Backend()
+    backend.settings = SimpleNamespace(group_only=True)
+    async with rpc_client(backend) as call:
+        tools = (await call("tools/list")).json()["result"]["tools"]
+        assert "reply_with_mentions" in {tool["name"] for tool in tools}
+        result = (await call("tools/call", {"name":"reply_with_mentions", "arguments":{
+            "request_id":"req_original","names":["Pin"],"text":"Hello"}})).json()["result"]
+        assert not result.get("isError", False)
+        assert backend.calls == [("mentions", "req_original", ["Pin"], "Hello")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group", [False, True])
+async def test_get_message_returns_native_image_and_original_caption(monkeypatch, group):
+    backend = Backend()
+    if group:
+        from types import SimpleNamespace
+        backend.settings = SimpleNamespace(group_only=True)
     png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1X0AAAAASUVORK5CYII=")
     url = "https://photo.talk.zdn.vn/example.png?token=test"
     async def get_message(request_id):
-        return {"request_id": request_id, "channel": "npc-personal", "text": "Read this screenshot",
-                "metadata": {"source": "zalo-private", "image_url": url}}
+        return {"request_id": request_id, "channel": "npc-group" if group else "npc-personal", "text": "Read this screenshot",
+                "metadata": {"source": "zalo-group" if group else "zalo-private", "image_url": url}}
     async def read_photo(value):
         assert value == url
         return png, "image/png"

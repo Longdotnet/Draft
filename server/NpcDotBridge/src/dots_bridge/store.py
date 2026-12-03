@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -373,7 +374,7 @@ class Store:
                     event["data"]["metadata"]["previous_turn"] = {
                         "request_id": previous_id,
                         "text": previous["text"][:3000],
-                        "reply": previous["reply"][:3000],
+                        "reply": group_context_reply(previous["reply"]),
                     }
                     values["event"] = json.dumps(event, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                     if len(values["event"].encode()) > 262144:
@@ -829,6 +830,19 @@ class Store:
             ).rowcount
 
         return await self.run(prune)
+
+
+def group_context_reply(reply: str) -> str:
+    # Rich reply payloads are transport instructions, not new authority or
+    # evidence of a delivered action. Do not repeat raw image bytes/URLs.
+    if reply.startswith("\0npc-mentions:"):
+        try:
+            payload = json.loads(reply[14:])
+            return ("[Yêu cầu tag đã được xử lý trong lượt trước] " + str(payload["Text"]))[:3000]
+        except (ValueError, TypeError, KeyError):
+            return "[Phản hồi tag ở lượt trước]"
+    return re.sub(r"(?m)^\s*!\[([^\]\r\n]{0,180})\]\((?:https://[^\s()]+|data:image/[^\s()]+)\)\s*$",
+                  r"[Ảnh: \1]", reply)[:3000]
 
 
 def public_message(row: dict) -> dict[str, Any]:

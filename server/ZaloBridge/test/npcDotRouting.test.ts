@@ -155,3 +155,15 @@ test("strict follow-up candidate must be checked by backend; never intercept oth
   assert.equal(selectNpcDotEvent({...group,mentions:[{uid:"123",pos:0,len:2}]},strict),null);
   assert.equal(selectNpcDotEvent({...group,content:"tiếp tục chơi bóng thôi"}, {...strict,strictGroup:false}),null);
 });
+
+test("strict group routes only explicitly addressed photos, not unrelated media",()=>{
+  const strict={...config,dynamicAccess:true,strictGroup:true};
+  const url="https://photo.talk.zdn.vn/photo.jpg?token=test";
+  const group={...dm,kind:"group" as const,threadId:"allowed",msgType:"chat.photo",content:{href:url,title:"NPC ơi đọc ảnh"}};
+  assert.equal(selectNpcDotEvent(group,strict)?.imageUrl,url);
+  assert.equal(selectNpcDotEvent({...group,content:{href:url}},strict),null);
+  assert.equal(selectNpcDotEvent({...group,content:{href:url},repliesToBot:true},strict)?.imageUrl,url);
+  assert.equal(selectNpcDotEvent({...group,content:{href:url},repliesToOther:true},strict),null);
+  assert.equal(selectNpcDotEvent({...group,content:{href:"https://127.0.0.1/photo.jpg",title:"NPC ơi đọc ảnh"}},strict)?.imageUrl,undefined);
+  assert.equal(selectNpcDotEvent(group,config),null);
+});

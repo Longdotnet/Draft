@@ -528,6 +528,65 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         Assert.DoesNotContain("[sticker:", suppressed[0].Text);
     }
 
+    [Theory]
+    [InlineData("mention",false)]
+    [InlineData("mention",true)]
+    [InlineData("image",false)]
+    [InlineData("gif",false)]
+    public async Task Rich_group_reply_is_bound_to_original_job_and_current_role(string kind,bool admin)
+    {
+        var ct=CancellationToken.None;
+        await using var connection=new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        var options=new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options;
+        var values=Settings();values["NpcDot:HostEnabled"]="true";values["NPC_DOT_API_KEY"]=new string('x',32);
+        var config=new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        var schema=new NpcDotSchema();
+        await using var db=new VolleyDraftDbContext(options);
+        await db.Database.EnsureCreatedAsync(ct);
+        db.Users.Add(new User{Id="admin",Email="rich@example.test"});
+        db.ZaloConnections.Add(new ZaloConnection{AdminUserId="admin",AccountZaloId="bot"});
+        await db.SaveChangesAsync(ct);await schema.EnsureAsync(db,ct);
+        const string actor="123456";
+        await new NpcDotAccess(db,config).ExecuteCommandAsync("bot","owner","private","owner","grant-rich",
+            "/npc grant "+actor+(admin?" admin":" member"),ct);
+        const string photo="https://photo.talk.zdn.vn/test.png";
+        var image=kind=="gif"?"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==":"https://upload.wikimedia.org/test.png";
+        var text=kind=="mention"?"\0npc-mentions:"+System.Text.Json.JsonSerializer.Serialize(new {Text="hello",Names=new[]{admin?"@all":"Pin"}}):$"![Ảnh]({image})";
+        var sub="sub_"+new string('a',64);
+        var remote=new DelegateHandler(async request=>{
+            if(request.Method==HttpMethod.Post){
+                var body=await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+                Assert.Equal("npc-group",body.GetProperty("channel").GetString());
+                Assert.Equal(NpcDotRouting.Hash("bot","allowed",actor),body.GetProperty("metadata").GetProperty("actor_scope").GetString());
+                Assert.Equal(photo,body.GetProperty("metadata").GetProperty("image_url").GetString());
+                return Json(new {request_id="req_rich",channel="npc-group",subscription_id=sub});
+            }
+            return Json(new {request_id="req_rich",channel="npc-group",subscription_id=sub,reply_status="replied",delivery_status="accepted",reply=text});
+        });
+        var sends=0;
+        using var provider=new HttpClient(new DelegateHandler(async request=>{
+            sends++;
+            Assert.Equal("/v1/npc-group-rich-messages",request.RequestUri!.AbsolutePath);
+            var body=await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+            Assert.Equal("allowed",body.GetProperty("groupId").GetString());
+            Assert.Equal(actor,body.GetProperty("actorId").GetString());
+            Assert.Equal(admin,body.GetProperty("allowAll").GetBoolean());
+            if(kind=="mention")Assert.Equal(admin?"@all":"Pin",body.GetProperty("mentionNames")[0].GetString());
+            else Assert.Equal(image,body.GetProperty("imageSource").GetString());
+            return Json(new {sent=true,mock=false,messageId="rich-receipt",mentionDelivered=kind=="mention",imageDelivered=kind!="mention"});
+        })){BaseAddress=new Uri("http://localhost:3000/")};
+        var relay=new NpcDotRelay(db,config,new ZaloCredentialProtector(config),new Factory(remote),new ZaloBridgeClient(provider),schema,new NpcDotWake(),NullLogger<NpcDotRelay>.Instance);
+        var input=Group with{SenderId=actor,MessageId="rich-original",Text="NPC ơi",ImageUrl=photo};
+        Assert.False(await relay.EnqueueAsync(input with{SenderId="stranger"},ct));
+        Assert.True(await relay.EnqueueAsync(input,ct));
+        Assert.True(await relay.RunOneAsync(ct));Assert.True(await relay.RunOneAsync(ct));Assert.True(await relay.RunOneAsync(ct));
+        Assert.False(await relay.RunOneAsync(ct));
+        Assert.Equal(1,sends);
+        var job=await db.NpcDotJobs.AsNoTracking().SingleAsync(ct);
+        Assert.Equal("done",job.Status);Assert.Null(job.LastError);
+    }
+
     [Fact]
     public async Task Group_authorization_microbenchmark()
     {

@@ -205,6 +205,21 @@ public sealed class ZaloBridgeClient
         SendGroupMessagePartAsync(accountId, groupId, message, [], null, idempotencyKey,
             null, null, null, parentMessageId);
 
+    internal async Task<BridgeSendMessageResponse> SendNpcRichGroupMessageAsync(
+        string accountId, string groupId, string actorId, string message, string idempotencyKey,
+        string? imageSource, string[]? mentionNames, bool allowAll, long deadlineUnixSeconds, string parentMessageId, CancellationToken ct)
+    {
+        using var response = await httpClient.PostAsJsonAsync("v1/npc-group-rich-messages", new
+        {
+            accountId, groupId, actorId, message, idempotencyKey, imageSource, mentionNames,
+            allowAll, deadlineUnixSeconds
+        }, ct);
+        var result = await ReadAsync<BridgeSendMessageResponse>(response);
+        if (result.Sent && !result.Mock && !string.IsNullOrWhiteSpace(result.MessageId))
+            await TryRememberProviderOutboundIdAsync(accountId, groupId, result.MessageId!, message, parentMessageId);
+        return result;
+    }
+
     internal async Task<BridgeSendMessageResponse> SendNpcStickerAsync(string scope, string accountId,
         string threadId, string reaction, JsonElement credentials, string idempotencyKey, CancellationToken ct)
     {
@@ -847,7 +862,8 @@ public sealed record BridgeHistoricalMessage(
 public sealed record BridgeListenerResponse(string AccountId, string BotId, long StartedAt, int GroupCount);
 public sealed record BridgeStopListenerResponse(bool Stopped);
 public sealed record BridgeOutgoingMention(string Uid, int Pos, int Len);
-public sealed record BridgeSendMessageResponse(bool Sent, bool Mock, string? MessageId = null, bool? ImageDelivered = null);
+public sealed record BridgeSendMessageResponse(bool Sent, bool Mock, string? MessageId = null, bool? ImageDelivered = null,
+    bool? MentionDelivered = null);
 public sealed record BridgeSendVideoResponse(bool Sent, bool Mock, string? MessageId = null);
 public sealed record BridgeUndoMessageResponse(bool Undone, string MessageId, int? Status = null);
 public sealed record BridgeSendStickerResponse(bool Sent, bool Mock, string? MessageId = null);
