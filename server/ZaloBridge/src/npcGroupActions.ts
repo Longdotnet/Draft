@@ -139,7 +139,7 @@ function providerMediaUrl(v:unknown):v is string{
   // These download CDN domains are used by Zalo as well as zdn.vn/zadn.vn.
   // This check applies only to provider upload receipts, never model media input.
   try{const u=new URL(v);return u.protocol==="https:"&&!u.username&&!u.password&&!u.port&&
-    /(^|\.)(zdn\.vn|zadn\.vn|zalo\.me|dlmd\.me|dlfl\.me)$/u.test(u.hostname);}catch{return false;}
+    /(^|\.)(zdn\.vn|zadn\.vn|zalo\.me|dlmd\.me|dlfl\.me|dlfl\.vn)$/u.test(u.hostname);}catch{return false;}
 }
 function logMediaUploadRejection(operation:string,stage:string,v:unknown){
   let kind="missing",domain:string|undefined;
@@ -153,7 +153,7 @@ function logMediaUploadRejection(operation:string,stage:string,v:unknown){
       kind=u.protocol!=="https:"?"non_https":u.username||u.password||u.port?"invalid_authority":"host_or_length_rejected";
     }catch{}
   }
-  console.warn("[NPC] media upload receipt rejected",{operation,stage,kind,domain});
+  console.warn("[NPC] media upload receipt rejected",JSON.stringify({operation,stage,kind,domain}));
 }
 export function validateFileInput(a:Record<string,unknown>):Attachment|null{
   if(!keys(a,["filename","text","base64","caption"])||!str(a.filename,100)||

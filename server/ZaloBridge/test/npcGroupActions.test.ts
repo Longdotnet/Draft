@@ -40,11 +40,11 @@ test("video and voice use provider upload receipts rather than invented media UR
   const uploads:string[]=[];
   const api={
     uploadAttachment:async(source,group,type)=>{assert.equal(group,"200");assert.equal(type,1);uploads.push(source.filename);
-      return source.filename.endsWith(".mp4")?[{fileType:"video",fileUrl:"https://video-stal-4.dlmd.me/test.mp4"}]:
+      return source.filename.endsWith(".mp4")?[{fileType:"video",fileUrl:"https://file.dlfl.vn/test.mp4"}]:
         source.filename.endsWith(".m4a")?[{fileType:"others",fileUrl:"https://f146-zvc.dlmd.me/test.m4a"}]:
         [{fileType:"image",normalUrl:"https://dlfl.me.evil.example/test.png",thumbUrl:"https://photo.zdn.vn/test.png"}];},
     sendVoice:async(opts)=>{assert.equal(opts.voiceUrl,"https://f146-zvc.dlmd.me/test.m4a");return {msgId:"88"};},
-    sendVideo:async(opts)=>{assert.equal(opts.videoUrl,"https://video-stal-4.dlmd.me/test.mp4");assert.equal(opts.thumbnailUrl,"https://photo.zdn.vn/test.png");return {msgId:"89"};}
+    sendVideo:async(opts)=>{assert.equal(opts.videoUrl,"https://file.dlfl.vn/test.mp4");assert.equal(opts.thumbnailUrl,"https://photo.zdn.vn/test.png");return {msgId:"89"};}
   } satisfies Partial<NpcActionApi>;
   const exec=(action:NpcAction["action"],args:Record<string,unknown>)=>executeNpcActionWithApi(api as unknown as NpcActionApi,{...request,action,args},original,3,run);
   assert.equal((await exec("send_video",{base64,thumbnail,duration_ms:1000,width:16,height:16})).receiptId,"89");
@@ -56,7 +56,7 @@ test("video and voice use provider upload receipts rather than invented media UR
 test("media upload receipt rejects lookalikes, credentials, plain HTTP and missing URL before native send",async()=>{
   const base64=Buffer.from("000000186674797069736f6d00000000","hex").toString("base64");
   let calls=0;
-  for(const url of [undefined,"https://video.dlmd.me.evil.example/a","https://u:p@video.dlmd.me/a","http://video.dlmd.me/a","https://video.dlmd.me:444/a"]){
+  for(const url of [undefined,"https://video.dlmd.me.evil.example/a","https://dlfl.vn.evil.example/a","https://u:p@video.dlmd.me/a","http://video.dlmd.me/a","https://video.dlmd.me:444/a"]){
     const api={uploadAttachment:async()=>[{fileType:"others",fileUrl:url}],sendVoice:async()=>{calls++;return {msgId:"88"};}} satisfies Partial<NpcActionApi>;
     const result=await executeNpcActionWithApi(api as unknown as NpcActionApi,{...request,action:"send_voice",args:{base64}},original,3,run);
     assert.equal(result.reason,"provider_upload_url_unavailable");
