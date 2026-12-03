@@ -44,3 +44,32 @@ async def test_photo_download_twenty_mib_boundary():
     with pytest.raises(BridgeError, match="20 MiB"):
         await read_photo(URL, transport=httpx.MockTransport(lambda _: httpx.Response(
             200, stream=OverLimit(), headers={"Content-Type": "image/png"})))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["application/octet-stream", "binary/octet-stream", "", "image/x-png"])
+async def test_cdn_binary_or_alias_header_uses_verified_photo_signature(header):
+    headers = {"Content-Type": header} if header else {}
+    response = httpx.Response(200, content=PNG, headers=headers)
+    assert await read_photo(URL, transport=httpx.MockTransport(lambda _: response)) == (PNG, "image/png")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header,body", [
+    ("application/octet-stream", b"<html>not an image</html>"),
+    ("image/jpeg", PNG),
+    ("text/html", PNG),
+    ("application/json", PNG),
+])
+async def test_binary_compatibility_does_not_bypass_format_checks(header, body):
+    with pytest.raises(BridgeError):
+        await read_photo(URL, transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=body, headers={"Content-Type": header})))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["image/jpg", "image/pjpeg", "application/octet-stream"])
+async def test_jpeg_alias_returns_canonical_mime(header):
+    jpeg = b"\xff\xd8\xff\xe0test\xff\xd9"
+    assert await read_photo(URL, transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, content=jpeg, headers={"Content-Type": header}))) == (jpeg, "image/jpeg")
