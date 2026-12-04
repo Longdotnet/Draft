@@ -88,6 +88,7 @@ class DotsBridge:
         self._change_epoch = uuid4().hex
         self._change_sequence = 0
         self._change_event = asyncio.Event()
+        self._image_previews: dict[tuple[str, str], tuple[float, bytes, str]] = {}
         self._has_received_handlers = False
         self._receiver = ReceivedDispatcher(
             list_received=self.list_received,
@@ -491,6 +492,8 @@ class DotsBridge:
                 "style and number from current request and previous corrections. For Vietnamese 'gái xinh' without other detail, "
                 "default to a tasteful portrait of a young adult woman, not a random unrelated portrait or a minor. "
                 "Inspect the actual visual candidate, not only its title or URL. "
+                "Use search_images or native web image search for relevant diverse sources, including everyday photos "
+                "when requested; try another candidate or refined query when a download fails. "
                 "Use inspect_image_candidate if available for a direct public image URL when you cannot otherwise see it. "
                 "Choose a matching adult portrait from a legitimate public source for nonsexual portrait requests; never substitute an unrelated image just because it uploads. "
                 "If no verified match is available, explain briefly or ask a focused preference; do not invent images or claim visual verification. "
@@ -642,6 +645,17 @@ class DotsBridge:
             raise BridgeError("scheduled_mutation_not_allowed", "Scheduled tasks are read-only except final text.", 403)
         return await self.group_action(request_id, action, args)
 
+    async def search_images(self, request_id: str, query: str, limit: int = 8) -> dict:
+        from .image_search import search_public_images
+        if not self.settings.group_only:
+            raise BridgeError("image_route_not_allowed", "A live group request is required.", 403)
+        await self.initialize()
+        await self.store.require_group_action_request(request_id, False)
+        request = await self.get_message(request_id)
+        if request["metadata"].get("scheduled_task"):
+            raise BridgeError("image_route_not_allowed", "Scheduled requests cannot search images.", 403)
+        return await search_public_images(query, limit)
+
     async def inspect_image_candidate(self, request_id: str, image_url: str) -> tuple[bytes, str]:
         if not self.settings.group_only:
             raise BridgeError("image_route_not_allowed", "A live group request is required.", 403)
@@ -651,6 +665,15 @@ class DotsBridge:
         if request["metadata"].get("scheduled_task"):
             raise BridgeError("image_route_not_allowed", "Scheduled requests cannot inspect image candidates.", 403)
         data, mime = await read_candidate_photo(image_url)
+        if len(data) <= NPC_IMAGE_MAX_BASE64 // 4 * 3:
+            now = time.monotonic()
+            for key, entry in list(self._image_previews.items()):
+                if entry[0] <= now:
+                    del self._image_previews[key]
+            key = (request_id, hashlib.sha256(data).hexdigest())
+            self._image_previews[key] = (now + 300, data, mime)
+            while len(self._image_previews) > 96:
+                del self._image_previews[next(iter(self._image_previews))]
         logger.info("NPC image candidate inspected request=%s mime=%s bytes=%d", request_id, mime, len(data))
         return data, mime
 
@@ -678,17 +701,39 @@ class DotsBridge:
 
     async def reply_with_image(self, request_id: str, caption: str, *, text: str = "",
                                image_url: str | None = None, image_base64: str | None = None,
-                               content_type: str | None = None) -> dict:
+                               content_type: str | None = None, image_ref: str | None = None) -> dict:
         """Persist one request-bound Zalo image reply using the durable final-reply fence."""
         request = await self.get_message(request_id)
         group = self.settings.group_only and request["channel"] == "npc-group" and request["metadata"].get("source") == "zalo-group"
         private = not self.settings.group_only and request["channel"] == "npc-personal" and request["metadata"].get("source") == "zalo-private"
         if not (group or private) or request["metadata"].get("scheduled_task"):
             raise BridgeError("image_route_not_allowed", "Image replies require an authorized NPC Zalo request.", 403)
-        if bool(image_url) == bool(image_base64):
-            raise BridgeError("invalid_image", "Provide exactly one image_url or image_base64.", 422)
+        if sum(bool(item) for item in (image_url, image_base64, image_ref)) != 1:
+            raise BridgeError("invalid_image", "Provide exactly one image_url, image_base64 or image_ref.", 422)
         if not caption.strip() or len(caption) > 180 or any(c in caption for c in "]\r\n\0") or len(text) > 4000 or "\0" in text:
             raise BridgeError("invalid_image", "Use a single-line caption (1–180 characters) and up to 4000 text characters.", 422)
+        if image_ref:
+            if not group or not re.fullmatch(r"[a-f0-9]{64}", image_ref):
+                raise BridgeError("invalid_image", "A group request-bound verified image reference is required.", 422)
+            entry = self._image_previews.get((request_id, image_ref))
+            if entry and entry[0] > time.monotonic():
+                _, raw, content_type = entry
+                image_base64 = base64.b64encode(raw).decode("ascii")
+            else:
+                # Identical final-reply retries remain idempotent even after a restart.
+                previous = request.get("reply") or ""
+                prefix = f"{text.rstrip()}\n![{caption.strip()}](data:".lstrip("\n")
+                match = re.fullmatch(r"(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})\)",
+                                     previous[len(prefix):]) if previous.startswith(prefix) else None
+                if match:
+                    try:
+                        raw = base64.b64decode(match[2], validate=True)
+                        if hashlib.sha256(raw).hexdigest() == image_ref:
+                            content_type, image_base64 = match[1], match[2]
+                    except (ValueError, binascii.Error):
+                        pass
+                if not image_base64:
+                    raise BridgeError("image_ref_unavailable", "Inspect the candidate again or use its verified URL.", 422)
         if image_url:
             if not valid_public_image_url(image_url, allow_gif=group):
                 raise BridgeError("invalid_image", "Use a direct HTTPS image URL from a supported public image origin.", 422)

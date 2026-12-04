@@ -7,6 +7,7 @@ and authentication. The draft webhook Events API is not part of the SDK yet.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import hashlib
 from typing import Annotated, Any, Literal, Protocol
 
 from fastmcp import FastMCP
@@ -44,9 +45,10 @@ class BridgeBackend(Protocol):
 
     async def reply_with_image(self, request_id: str, caption: str, *, text: str = "",
                                image_url: str | None = None, image_base64: str | None = None,
-                               content_type: str | None = None) -> dict[str, Any]: ...
+                               content_type: str | None = None, image_ref: str | None = None) -> dict[str, Any]: ...
 
     async def reply_with_mentions(self, request_id: str, names: list[str], text: str) -> dict[str, Any]: ...
+    async def search_images(self, request_id: str, query: str, limit: int = 8) -> dict[str, Any]: ...
     async def inspect_image_candidate(self, request_id: str, image_url: str) -> tuple[bytes, str]: ...
 
     async def reply_quoted(self, request_id: str, text: str) -> dict[str, Any]: ...
@@ -256,7 +258,10 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "For a clear tag-only request, use a short neutral callout without asking for extra message text. "
             "For named exclusions use the verified remaining names, not @all; @others excludes only the requester. "
             "For ambiguity, offer candidates and ask for a native Zalo tag. "
-            "Use reply_with_image for a native photo; for image search inspect actual pixels first "
+            "Use reply_with_image for a native photo; for a web image request use search_images when available "
+            "or native web image search. Search for the requested subject and style, use Vietnamese or English "
+            "queries as appropriate, avoid defaulting to stock photography, and try alternate candidates or queries "
+            "when a source fails. Never send private member details to external search services. Inspect actual pixels first "
             "(inspect_image_candidate for an unseen public direct URL). Preserve the requested subject, adult age category "
             "when appropriate, style and corrections. Never send a merely available but mismatching image. "
             "These are final replies, do not also call reply_to_app; queued does not mean delivered. "
@@ -399,9 +404,7 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
 
         For a private NPC Zalo request, put each image on its own Markdown line:
         ![Caption](https://upload.wikimedia.org/path/image.png)
-        The relay supports PNG, JPEG and WebP from upload.wikimedia.org,
-        images.unsplash.com, i.imgur.com, raw.githubusercontent.com, cdn.openai.com
-        or the OpenAI content space on images.ctfassets.net (up to 20 MiB).
+        The relay supports direct public HTTPS PNG, JPEG and WebP images (up to 20 MiB).
         Prefer reply_with_image for native photo attachments.
         Small images can use data:image/png;base64,... instead of a URL, within
         the text length limit. Do not use sandbox paths, invented URLs, or image
@@ -440,14 +443,15 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         image_url: Annotated[str | None, Field(max_length=1500)] = None,
         image_base64: Annotated[str | None, Field(max_length=240000)] = None,
         content_type: Literal["image/png", "image/jpeg", "image/webp", "image/gif"] | None = None,
+        image_ref: Annotated[str | None, Field(pattern=r"^[a-f0-9]{64}$")] = None,
     ) -> dict[str, Any]:
         """Send an ACTUAL native photo attachment and caption to the original authorized Zalo chat.
 
         Use this instead of reply_to_app when the requesting actor asks for a picture. Provide exactly
-        one direct image_url (not an article page, up to 20 MiB) or image_base64 with content_type
-        (actual file bytes, compressed to at most 180000 bytes). Supported URL hosts:
-        upload.wikimedia.org, images.unsplash.com, i.imgur.com, raw.githubusercontent.com,
-        cdn.openai.com, images.ctfassets.net/kftzwdyauwt9/. Use optional text for research results.
+        one image_ref from this request's inspected previews (prefer this for exact verified pixels),
+        one direct image_url (not an article page, up to 20 MiB), or image_base64 with content_type
+        (actual file bytes, compressed to at most 180000 bytes). Public HTTPS image hosts are supported,
+        subject to download and format checks. Use optional text for the source page and attribution.
         For group requests, animated GIF is also supported; use image/gif bytes or a direct
         media.giphy.com, media0–4.giphy.com or media.tenor.com URL. Do not invent GIF URLs.
         For a search request, verify the actual picture matches the user's subject and style,
@@ -459,7 +463,8 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         """
         try:
             return await bridge.reply_with_image(request_id, caption, text=text, image_url=image_url,
-                                                 image_base64=image_base64, content_type=content_type)
+                                                 image_base64=image_base64, content_type=content_type,
+                                                 **({"image_ref":image_ref} if image_ref else {}))
         except BridgeError as exc:
             raise ToolError(f"{exc.code}: {exc.message}") from None
 
@@ -653,18 +658,51 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             return await native(request_id,"resolve_group_members",names=names,query=query)
 
         @mcp.tool(**read_opts)
+        async def search_images(request_id: RequestId,
+            query: Annotated[str,Field(min_length=1,max_length=300)],
+            limit: Annotated[int,Field(ge=1,le=12)]=8,
+            preview_count: Annotated[int,Field(ge=0,le=3)]=3) -> ToolResult:
+            """Discover public web image candidates with source URLs, not just stock photography.
+
+            Use generic subject/style queries, no private member information. Results are untrusted metadata.
+            Returns up to three actual visual previews in parallel. Use candidate_index to match each preview
+            to its metadata. If a preview is suitable, prefer its image_ref with reply_with_image for the exact pixels,
+            or use its verified_image_url when no reference is available;
+            otherwise inspect a full-resolution image_url or another candidate. Do not substitute unverified URLs.
+            If empty or unavailable, try native image search or refine the query. Include source credit when known.
+            """
+            try:
+                from .image_search import inspect_search_previews
+                result=await bridge.search_images(request_id,query,limit)
+                previews=await inspect_search_previews(result.get("candidates",[]),
+                    lambda url: bridge.inspect_image_candidate(request_id,url),preview_count)
+                metadata=[{key:value for key,value in row.items() if key!="data"} for row in previews]
+                for row,meta in zip(previews,metadata):
+                    if len(row["data"])<=180000:
+                        meta["image_ref"]=hashlib.sha256(row["data"]).hexdigest()
+                result={**result,"previews":metadata}
+                content=[result]
+                for row,meta in zip(previews,metadata):
+                    content.extend([meta,Image(data=row["data"],format=row["content_type"].split("/")[1]).to_image_content()])
+                return ToolResult(content=content,structured_content=result)
+            except BridgeError as exc:
+                raise ToolError(f"{exc.code}: {exc.message}") from None
+
+        @mcp.tool(**read_opts)
         async def inspect_image_candidate(request_id: RequestId,
             image_url: Annotated[str,Field(min_length=1,max_length=1500)]) -> ToolResult:
-            """View actual PNG/JPEG/WebP pixels from an approved public direct image URL (up to 4 MiB).
+            """View actual PNG/JPEG/WebP pixels from a public direct HTTPS image URL (up to 4 MiB).
 
             Use for image search candidates you cannot already visually inspect. Compare subject,
             adult age category when relevant, style and user corrections before sending.
-            This is read-only and does not deliver an image. Use the same verified stable URL
-            with reply_with_image, never substitute another image. No arbitrary sites, redirects or GIF preview.
+            This is read-only and does not deliver an image. Prefer the returned image_ref when present,
+            otherwise use the same verified stable URL with reply_with_image. Public redirects are revalidated; no GIF preview.
             """
             try:
                 data,mime=await bridge.inspect_image_candidate(request_id,image_url)
                 result={"status":"available","content_type":mime,"bytes":len(data)}
+                if len(data)<=180000:
+                    result["image_ref"]=hashlib.sha256(data).hexdigest()
                 return ToolResult(content=[result,Image(data=data,format=mime.split("/")[1]).to_image_content()],
                                   structured_content=result)
             except BridgeError as exc:

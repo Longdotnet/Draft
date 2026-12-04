@@ -83,8 +83,8 @@ async def test_public_candidate_preview_returns_actual_pixels_with_bounded_origi
         seen.append(str(request.url))
         return httpx.Response(200,content=PNG,headers={"Content-Type":"image/png"})
     assert await read_candidate_photo(url,transport=httpx.MockTransport(handler)) == (PNG,"image/png")
-    for bad in ("https://127.0.0.1/a.png","https://upload.wikimedia.org.evil.test/a.png",
-                "https://images.ctfassets.net/other/a.png","https://user@upload.wikimedia.org/a.png",
+    for bad in ("https://127.0.0.1/a.png","https://localhost/a.png",
+                "https://user@upload.wikimedia.org/a.png",
                 "https://upload.wikimedia.org:444/a.png",URL):
         with pytest.raises(BridgeError):
             await read_candidate_photo(bad,transport=httpx.MockTransport(handler))
@@ -94,3 +94,34 @@ async def test_public_candidate_preview_returns_actual_pixels_with_bounded_origi
         httpx.Response(200,content=PNG,headers={"Content-Length":str(MAX_CANDIDATE_BYTES+1)})):
         with pytest.raises(BridgeError):
             await read_candidate_photo(url,transport=httpx.MockTransport(lambda _:response))
+
+
+@pytest.mark.asyncio
+async def test_public_image_dns_pin_and_reject_mixed_addresses(monkeypatch):
+    import asyncio
+    from dots_bridge.npc_photo import public_image_target
+    loop = asyncio.get_running_loop()
+    async def resolve(host, port, **kwargs):
+        assert host == "i.pinimg.com" and port == 443
+        return [(2, 1, 6, "", ("8.8.8.8",443))]
+    monkeypatch.setattr(loop,"getaddrinfo",resolve)
+    target, headers, ext = await public_image_target("https://i.pinimg.com/a.jpg")
+    assert str(target)=="https://8.8.8.8/a.jpg"
+    assert headers=={"Host":"i.pinimg.com"} and ext=={"sni_hostname":"i.pinimg.com"}
+    async def mixed(*args, **kwargs):
+        return [(2,1,6,"",("8.8.8.8",443)),(2,1,6,"",("127.0.0.1",443))]
+    monkeypatch.setattr(loop,"getaddrinfo",mixed)
+    with pytest.raises(BridgeError,match="public addresses"):
+        await public_image_target("https://i.pinimg.com/a.jpg")
+
+
+@pytest.mark.asyncio
+async def test_public_redirect_and_new_image_origin():
+    seen=[]
+    def handler(request):
+        seen.append(str(request.url))
+        if len(seen)==1:
+            return httpx.Response(302,headers={"Location":"https://i.pinimg.com/a.png"})
+        return httpx.Response(200,content=PNG,headers={"Content-Type":"image/png"})
+    assert await read_candidate_photo("https://kenh14cdn.com/a.png",transport=httpx.MockTransport(handler))==(PNG,"image/png")
+    assert seen==["https://kenh14cdn.com/a.png","https://i.pinimg.com/a.png"]

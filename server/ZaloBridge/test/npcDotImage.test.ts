@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadNpcDotImage, npcDotImageFallback } from "../src/npcDotImage.js";
+import { loadNpcDotImage, npcDotImageFallback, isPublicImageAddress } from "../src/npcDotImage.js";
 import { sendNpcPrivateMessageWithApi } from "../src/zaloGateway.js";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1X0AAAAASUVORK5CYII=", "base64");
@@ -27,7 +27,7 @@ test("NPC public image download validates origin, redirect policy, MIME and boun
     return new Response(new Uint8Array(png), { headers: { "content-type": "image/png" } });
   };
   assert.deepEqual((await loadNpcDotImage(publicUrl, mockFetch)).data, png);
-  for (const url of ["https://127.0.0.1/image.png", "https://upload.wikimedia.org.evil.test/image.png", "https://user@upload.wikimedia.org/image.png", "http://upload.wikimedia.org/image.png", "https://upload.wikimedia.org:1234/image.png"]) {
+  for (const url of ["https://127.0.0.1/image.png", "https://localhost/image.png", "https://user@upload.wikimedia.org/image.png", "http://upload.wikimedia.org/image.png", "https://upload.wikimedia.org:1234/image.png"]) {
     await assert.rejects(loadNpcDotImage(url, mockFetch), /origin not allowed/);
   }
   assert.equal(calls, 1);
@@ -41,14 +41,19 @@ test("NPC public image download validates origin, redirect policy, MIME and boun
   assert.doesNotMatch(npcDotImageFallback("Caption", "data:image/png;base64,abc"), /base64/);
 });
 
-test("OpenAI image CDN scope is allowed but unrelated Contentful spaces are blocked", async () => {
+test("Public image CDN and unrelated publishers are allowed, internal addresses are not", async () => {
   const openaiUrl = "https://images.ctfassets.net/kftzwdyauwt9/example.png";
   const fetcher: typeof fetch = async (url) => {
     assert.equal(String(url), openaiUrl);
     return new Response(new Uint8Array(png), { headers: { "content-type": "image/png" } });
   };
   assert.deepEqual((await loadNpcDotImage(openaiUrl, fetcher)).data, png);
-  await assert.rejects(loadNpcDotImage("https://images.ctfassets.net/other/example.png", fetcher), /origin not allowed/);
+  for(const url of ["https://images.ctfassets.net/other/example.png","https://i.pinimg.com/example.png","https://kenh14cdn.com/example.png"]){
+    assert.deepEqual((await loadNpcDotImage(url,async()=>new Response(new Uint8Array(png),{headers:{"content-type":"image/png"}}))).data,png);
+  }
+  for(const ip of ["127.0.0.1","10.0.0.1","169.254.169.254","100.64.0.1","::1","::ffff:8.8.8.8","fc00::1","2001:db8::1","2002:7f00:1::1"]) assert.equal(isPublicImageAddress(ip),false,ip);
+  for(const ip of ["8.8.8.8","1.1.1.1","2606:4700:4700::1111"]) assert.equal(isPublicImageAddress(ip),true,ip);
+  await assert.rejects(loadNpcDotImage("https://example.com/a.png",async()=>new Response(null,{status:302,headers:{Location:"https://127.0.0.1/a.png"}})),/origin not allowed/);
 });
 
 test("private provider send uses an actual attachment, verifies its receipt and falls back before sending", async () => {

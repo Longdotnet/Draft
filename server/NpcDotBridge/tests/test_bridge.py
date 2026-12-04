@@ -699,7 +699,7 @@ async def test_native_image_reply_is_private_durable_and_idempotent(bridge, call
     assert "reply_with_image" in callback.events[-1]["payload"]["data"]["metadata"]["reply_capability"]
     assert (await bridge.get_message(sent["request_id"]))["text"] == "Send photo"
     url = "https://images.ctfassets.net/kftzwdyauwt9/example.png"
-    for bad_url in ("https://127.0.0.1/image.png", "https://images.ctfassets.net/other/image.png"):
+    for bad_url in ("https://127.0.0.1/image.png", "https://localhost/image.png"):
         with pytest.raises(BridgeError, match="supported public image origin"):
             await bridge.reply_with_image(sent["request_id"], "Photo", image_url=bad_url)
     result = await bridge.reply_with_image(sent["request_id"], "Photo", image_url=url, text="Research")

@@ -56,6 +56,10 @@ class Backend:
         self.calls.append(("inspect",request_id,image_url))
         return base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1X0AAAAASUVORK5CYII="),"image/png"
 
+    async def search_images(self, request_id, query, limit):
+        self.calls.append(("search_images",request_id,query,limit))
+        return {"status":"ok","candidates":[{"image_url":"https://i.pinimg.com/test.jpg"}]}
+
     async def execute_group_action(self, request_id, action, args):
         self.calls.append(("action", request_id, action, args))
         return {"status": "ok", "receiptId": "1234"}
@@ -153,7 +157,7 @@ async def test_group_action_catalog_and_chain():
                 "create_reminder","list_reminders","send_file","send_video","send_voice",
                 "get_group_history","create_scheduled_task","list_scheduled_tasks",
                 "cancel_scheduled_task","create_scheduled_action","manage_scheduled_task",
-                "resolve_group_members","inspect_image_candidate","search_group_history",
+                "resolve_group_members","inspect_image_candidate","search_images","search_group_history",
                 "get_group_history_coverage","get_group_thread"} <= names
         for name, args in [
             ("resolve_group_members", {"names":["@self","Pin"]}),
@@ -187,6 +191,14 @@ async def test_group_action_catalog_and_chain():
         assert not r.get("isError",False),r
         assert any(c["type"]=="image" and c["mimeType"]=="image/png" for c in r["content"])
         assert backend.calls[-1]==("inspect",request_id,preview_url)
+        r=(await call("tools/call",{"name":"search_images","arguments":{"request_id":request_id,"query":"volleyball","limit":4}})).json()["result"]
+        assert not r.get("isError",False),r
+        assert backend.calls[-2:]==[("search_images",request_id,"volleyball",4),("inspect",request_id,"https://i.pinimg.com/test.jpg")]
+        assert any(c["type"]=="image" for c in r["content"])
+        ref=r["structuredContent"]["previews"][0]["image_ref"]
+        r=(await call("tools/call",{"name":"reply_with_image","arguments":{"request_id":request_id,"caption":"Volleyball","image_ref":ref}})).json()["result"]
+        assert not r.get("isError",False),r
+        assert backend.calls[-1][3]["image_ref"]==ref
 
 
 @pytest.mark.asyncio

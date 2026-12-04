@@ -50,15 +50,13 @@ Python host. The new route is disabled unless configured on both Draft and Zalo 
 - In a final `reply_to_app` text (legacy clients), put each image on its own Markdown line, e.g.
   `![Caption](https://upload.wikimedia.org/path/image.png)`. The private relay
   sends an actual Zalo attachment, keeping other reply text and per-part delivery
-  receipts. Up to three images, PNG/JPEG/WebP, 5 MiB each from the exact public
-  hosts upload.wikimedia.org, images.unsplash.com, i.imgur.com and
-  raw.githubusercontent.com, cdn.openai.com, and the OpenAI Contentful space
-  images.ctfassets.net/kftzwdyauwt9/. Downloads reject redirects and validate byte size
-  and media type. Unsupported or unreachable images fall back to a text link.
+  receipts. Up to three images, PNG/JPEG/WebP, up to 20 MiB each from direct public HTTPS
+  URLs. Downloads validate DNS addresses and pin TLS to a public address, revalidate up to
+  three redirects, and check byte size and media type. Unsupported or unreachable images fall back to a text link.
 - Small inline images can use `![Caption](data:image/png;base64,...)` (also JPEG
   or WebP); the existing 64,000 character reply limit applies, with at most
   62,000 base64 characters for legacy text. The explicit tool accepts up to
-  240,000 base64 characters (180,000 decoded bytes). No private/sandbox URL or arbitrary host is fetched.
+  240,000 base64 characters (180,000 decoded bytes). Private network and sandbox URLs cannot be fetched.
   Inline failures produce an explanatory text rather than exposing base64.
 - Group, progress, existing OAuth scopes and original MCP arguments remain unchanged. A provider send
   with unknown outcome is still fenced as uncertain rather than retried.

@@ -1,11 +1,55 @@
 import { imageSize } from "image-size";
+import { lookup } from "node:dns/promises";
+import { request } from "node:https";
+import { BlockList, isIP } from "node:net";
+import { Readable } from "node:stream";
 
-// Only established public image origins may be fetched on behalf of a Dot.
-// Do not use the generic configured-image downloader for model-provided URLs.
-const imageHosts = new Set(["upload.wikimedia.org", "images.unsplash.com", "i.imgur.com", "raw.githubusercontent.com", "cdn.openai.com", "images.ctfassets.net"]);
+// Resolve and pin public HTTPS addresses instead of restricting image publishers.
 const maxImageBytes = 20 * 1024 * 1024;
 const inlinePattern = /^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/;
 const gifHosts = new Set(["media.giphy.com", "media0.giphy.com", "media1.giphy.com", "media2.giphy.com", "media3.giphy.com", "media4.giphy.com", "media.tenor.com"]);
+
+const blockedV4 = new BlockList();
+for (const [net, prefix] of [["0.0.0.0",8],["10.0.0.0",8],["100.64.0.0",10],["127.0.0.0",8],["169.254.0.0",16],["172.16.0.0",12],["192.0.0.0",24],["192.0.2.0",24],["192.88.99.0",24],["192.168.0.0",16],["198.18.0.0",15],["198.51.100.0",24],["203.0.113.0",24],["224.0.0.0",3]] as const) blockedV4.addSubnet(net,prefix,"ipv4");
+const globalV6 = new BlockList();
+globalV6.addSubnet("2000::",3,"ipv6");
+const blockedV6 = new BlockList();
+for (const [net,prefix] of [["2001::",23],["2001:db8::",32],["2002::",16],["3fff::",20]] as const) blockedV6.addSubnet(net,prefix,"ipv6");
+
+export function isPublicImageAddress(address: string): boolean {
+  const version = isIP(address);
+  return version === 4 ? !blockedV4.check(address,"ipv4") : version === 6 && globalV6.check(address,"ipv6") && !blockedV6.check(address,"ipv6");
+}
+
+export function publicImageUrl(source:string, allowGif=false): URL {
+  if(source.length>1500 || /[\s()\\\x00-\x1f\x7f]/u.test(source)) throw new Error("Invalid NPC image URL");
+  const url = new URL(source);
+  if(url.protocol!=="https:" || url.username || url.password || url.port || url.hash ||
+     !/^(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*$/i.test(url.hostname) ||
+     /^photo[-a-z0-9]*\.(?:talk\.)?(?:zdn\.vn|zadn\.vn)$/i.test(url.hostname) ||
+     (!allowGif && gifHosts.has(url.hostname))) throw new Error("NPC image origin not allowed");
+  return url;
+}
+
+async function pinnedImageFetch(url: URL, signal: AbortSignal): Promise<Response> {
+  const addresses = await lookup(url.hostname,{all:true});
+  if (!addresses.length || addresses.some(a=>!isPublicImageAddress(a.address))) throw new Error("NPC image host is not public");
+  signal.throwIfAborted();
+  const target=addresses[0]!;
+  return new Promise((resolve,reject)=>{
+    const req=request({hostname:target.address,family:target.family,port:443,servername:url.hostname,
+      path:url.pathname+url.search,method:"GET",agent:false,signal,
+      headers:{Host:url.host,Accept:"image/png,image/jpeg,image/webp,image/gif"}},res=>{
+      const headers=new Headers();
+      for(const [key,value] of Object.entries(res.headers)) if(value!==undefined) headers.set(key,Array.isArray(value)?value.join(", "):value);
+      const status=res.statusCode??502;
+      if([204,205,304].includes(status)){res.destroy();resolve(new Response(null,{status,headers}));return;}
+      resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>,{status,headers}));
+    });
+    req.on("error",reject);
+    req.end();
+  });
+}
 
 export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fetch, allowGif = false) {
   let data: Buffer;
@@ -19,13 +63,16 @@ export async function loadNpcDotImage(source: string, fetcher: typeof fetch = fe
     if (data.toString("base64") !== encoded) throw new Error("Invalid NPC inline image encoding");
     contentType = `image/${inline[1]}`;
   } else {
-    if (source.length > 1500) throw new Error("Invalid NPC image URL size");
-    const url = new URL(source);
-    if (url.protocol !== "https:" || url.username || url.password || url.port || !(imageHosts.has(url.hostname) || allowGif && gifHosts.has(url.hostname)))
-      throw new Error("NPC image origin not allowed");
-    if (url.hostname === "images.ctfassets.net" && !url.pathname.startsWith("/kftzwdyauwt9/"))
-      throw new Error("NPC image origin not allowed");
-    const response = await fetcher(url, { redirect: "error", signal: AbortSignal.timeout(30000) });
+    let url=publicImageUrl(source,allowGif);
+    const signal=AbortSignal.timeout(30000);
+    let response:Response;
+    for(let hop=0;;hop++){
+      response=fetcher===fetch ? await pinnedImageFetch(url,signal) : await fetcher(url,{redirect:"error",signal});
+      const location=response.headers.get("location");
+      if(![301,302,303,307,308].includes(response.status)||!location||hop>=3)break;
+      await response.body?.cancel();
+      url=publicImageUrl(new URL(location,url).href,allowGif);
+    }
     contentType = ((response.headers.get("content-type") ?? "").split(";")[0] ?? "").trim().toLowerCase();
     const allowedTypes = allowGif ? ["image/png", "image/jpeg", "image/webp", "image/gif"] : ["image/png", "image/jpeg", "image/webp"];
     if(contentType==="image/jpg"||contentType==="image/pjpeg")contentType="image/jpeg";

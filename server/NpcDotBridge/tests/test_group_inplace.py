@@ -10,6 +10,45 @@ import pytest
 from test_bridge import subscription_params
 
 
+async def test_verified_image_reference_is_request_bound_and_restart_idempotent(tmp_path,monkeypatch):
+    import base64
+    import hashlib
+    import json
+    image=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1X0AAAAASUVORK5CYII=")
+    calls=[]
+    async def download(url):
+        calls.append(url)
+        return image,"image/png"
+    async def callback(url,body,headers):
+        payload=json.loads(body)
+        if payload.get("type")=="verification": return httpx.Response(200,json={"challenge":payload["challenge"]})
+        return httpx.Response(202)
+    monkeypatch.setattr("dots_bridge.bridge.read_candidate_photo",download)
+    settings=Settings(owner_key="o"*32,api_key="a"*32,storage_key=Fernet.generate_key().decode(),db_path=tmp_path/"preview.db",group_only=True)
+    bridge=DotsBridge(settings,webhook_post=callback)
+    meta={"source":"zalo-group","group_scope":"a"*64,"actor_role":"member","actor_scope":"b"*64}
+    try:
+        await bridge.subscribe(subscription_params(channel="npc-group"),bridge.owner_user_id)
+        await bridge.send_message("activate",channel="npc-group",metadata={**meta,"actor_role":"super_admin"})
+        first=await bridge.send_message("find cat",channel="npc-group",metadata=meta)
+        second=await bridge.send_message("find dog",channel="npc-group",metadata={**meta,"actor_scope":"c"*64})
+        url="https://api.openverse.org/v1/images/example/thumb/"
+        await bridge.inspect_image_candidate(first["request_id"],url)
+        ref=hashlib.sha256(image).hexdigest()
+        with pytest.raises(BridgeError,match="Inspect the candidate again"):
+            await bridge.reply_with_image(second["request_id"],"Cat",image_ref=ref)
+        result=await bridge.reply_with_image(first["request_id"],"Cat",image_ref=ref)
+        assert (await bridge.get_message(first["request_id"]))["reply"]==f"![Cat](data:image/png;base64,{base64.b64encode(image).decode()})"
+        restarted=DotsBridge(settings,webhook_post=callback)
+        try:
+            assert result==await restarted.reply_with_image(first["request_id"],"Cat",image_ref=ref)
+        finally:
+            await restarted.close()
+        assert calls==[url]
+    finally:
+        await bridge.close()
+
+
 def test_conversion_uses_same_origin_and_keys_but_fresh_state(monkeypatch):
     values = {
         "PUBLIC_ORIGIN": "https://bridge.example",
@@ -198,7 +237,7 @@ async def test_native_group_actions_enforce_request_role_and_scheduled_boundary(
             await bridge.execute_group_action(scheduled["request_id"],"resolve_group_members",{})
         with pytest.raises(BridgeError):
             await bridge.inspect_image_candidate(scheduled["request_id"],"https://upload.wikimedia.org/example.png")
-        with pytest.raises(BridgeError,match="Unsupported public image origin"):
+        with pytest.raises(BridgeError,match="Invalid public image URL"):
             await bridge.inspect_image_candidate(member["request_id"],"https://127.0.0.1/photo.png")
         await bridge.reply_quoted(owner["request_id"],"Done")
         with pytest.raises(BridgeError):
