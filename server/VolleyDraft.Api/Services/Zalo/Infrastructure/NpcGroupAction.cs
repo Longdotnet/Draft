@@ -17,9 +17,10 @@ public sealed class NpcGroupAction(
     ILogger<NpcGroupAction> logger,NpcDotSchedule? schedules=null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-    private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules","resolve_group_members"];
+    private static readonly HashSet<string> HistoryQueries = ["group_history_search","group_history_coverage","group_history_thread"];
+    private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules","resolve_group_members",..HistoryQueries];
     private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule","manage_schedule"];
-    private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule","manage_schedule"];
+    private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule","manage_schedule",..HistoryQueries];
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     public sealed record Receipt(string PayloadHash, string Status, string? ResultJson);
 
@@ -55,6 +56,22 @@ public sealed class NpcGroupAction(
         {
             try
             {
+                if (HistoryQueries.Contains(action))
+                {
+                    if(!config.GetValue("NpcDot:HistoryQueryEnabled",false)||
+                       !(config["NpcDot:HistoryGroupIds"]??"").Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries)
+                           .Contains(job.ThreadId,StringComparer.Ordinal))return new("unavailable",Reason:"history_query_disabled");
+                    var membership=await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
+                        "verify_membership",JsonSerializer.SerializeToElement(new{}),true,Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct);
+                    if(membership.Status!="ok")return new("forbidden",Reason:"history_membership_unverified");
+                    var readResult=await new NpcGroupHistoryQuery(db,job,access.Route.ApiKey,
+                        config.GetValue("NpcDot:HistoryAllowPreJoin",false)).ExecuteAsync(action,request.Args,ct);
+                    if(await AuthorizedAsync() is null||Math.Min(job.ExpiresAt,job.CreatedAt+deadline)<=Now||
+                        !await db.NpcDotJobs.AsNoTracking().AnyAsync(x=>x.Id==job.Id&&x.Status=="waiting",ct))
+                        return new("forbidden",Reason:"history_request_no_longer_authorized");
+                    logger.LogInformation("NPC history read action={Action} status={Status} reason={Reason}",action,readResult.Status,readResult.Reason);
+                    return readResult;
+                }
                 if (action == "group_history")
                 {
                     var history=await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,

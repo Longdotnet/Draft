@@ -129,9 +129,14 @@ async def test_group_action_catalog_and_chain():
                 "create_reminder","list_reminders","send_file","send_video","send_voice",
                 "get_group_history","create_scheduled_task","list_scheduled_tasks",
                 "cancel_scheduled_task","create_scheduled_action","manage_scheduled_task",
-                "resolve_group_members","inspect_image_candidate"} <= names
+                "resolve_group_members","inspect_image_candidate","search_group_history",
+                "get_group_history_coverage","get_group_thread"} <= names
         for name, args in [
             ("resolve_group_members", {"names":["@self","Pin"]}),
+            ("get_group_history", {"hours":6,"limit":30}),
+            ("search_group_history", {"hours":72,"sender":"Long","query":"sân","limit":10}),
+            ("get_group_history_coverage", {}),
+            ("get_group_thread", {"reference":"signed-reference"}),
             ("react_to_message", {"reaction":"heart"}),
             ("send_file", {"filename":"test.txt","text":"test"}),
             ("create_scheduled_action", {"task":"Open poll","delay_seconds":120,
@@ -143,6 +148,10 @@ async def test_group_action_catalog_and_chain():
             assert not r.get("isError",False), r
         assert backend.calls == [
             ("action",request_id,"resolve_group_members",{"names":["@self","Pin"]}),
+            ("action",request_id,"group_history",{"hours":6,"limit":30}),
+            ("action",request_id,"group_history_search",{"hours":72,"sender":"Long","query":"sân","kind":"text","include_bot":False,"limit":10}),
+            ("action",request_id,"group_history_coverage",{}),
+            ("action",request_id,"group_history_thread",{"reference":"signed-reference"}),
             ("action",request_id,"react",{"reaction":"heart"}),
             ("action",request_id,"send_file",{"filename":"test.txt","text":"test"}),
             ("action",request_id,"create_schedule",{"task":"Open poll","delay_seconds":120,

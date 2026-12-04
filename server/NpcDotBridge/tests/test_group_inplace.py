@@ -185,10 +185,14 @@ async def test_native_group_actions_enforce_request_role_and_scheduled_boundary(
         scheduled=await bridge.send_message("test",channel="npc-group",metadata={**meta,"scheduled_task":True})
         with pytest.raises(BridgeError):
             await bridge.execute_group_action(member["request_id"],"vote_poll",{})
+        for kind in ("group_history","group_history_search","group_history_coverage","group_history_thread"):
+            with pytest.raises(BridgeError):
+                await bridge.execute_group_action(member["request_id"],kind,{})
         with pytest.raises(BridgeError):
             await bridge.execute_group_action(scheduled["request_id"],"react",{"reaction":"heart"})
         assert (await bridge.execute_group_action(owner["request_id"],"react",{"reaction":"heart"}))["status"]=="ok"
         assert (await bridge.execute_group_action(scheduled["request_id"],"list_polls",{}))["status"]=="ok"
+        assert (await bridge.execute_group_action(scheduled["request_id"],"group_history_search",{"hours":24}))["status"]=="ok"
         assert (await bridge.execute_group_action(member["request_id"],"resolve_group_members",{"names":["@self"]}))["status"]=="ok"
         with pytest.raises(BridgeError):
             await bridge.execute_group_action(scheduled["request_id"],"resolve_group_members",{})
@@ -199,6 +203,6 @@ async def test_native_group_actions_enforce_request_role_and_scheduled_boundary(
         await bridge.reply_quoted(owner["request_id"],"Done")
         with pytest.raises(BridgeError):
             await bridge.execute_group_action(owner["request_id"],"react",{"reaction":"heart"})
-        assert len(calls)==3
+        assert len(calls)==4
     finally:
         await bridge.close()
