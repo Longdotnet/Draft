@@ -60,6 +60,22 @@ class Backend:
         self.calls.append(("search_images",request_id,query,limit))
         return {"status":"ok","candidates":[{"image_url":"https://i.pinimg.com/test.jpg"}]}
 
+    async def discover_media(self,request_id,query,kind,limit):
+        self.calls.append(("media_search",request_id,query,kind,limit))
+        return {"status":"ok","candidates":[{"media_url":"https://example.com/test.mp4"}]}
+
+    async def inspect_media(self,request_id,media_url,max_frames=9):
+        self.calls.append(("media_inspect",request_id,media_url))
+        return {"duration_ms":90000,"has_audio":True,"frames":[{"timestamp_ms":1000,"data":b"\xff\xd8\xfftest"}]}
+
+    async def prepare_media_clip(self,request_id,media_url,start_ms,end_ms,output):
+        self.calls.append(("media_prepare",request_id,media_url,start_ms,end_ms,output))
+        return {"video_ref":"a"*64,"duration_ms":90000}
+
+    async def send_prepared_video(self,request_id,video_ref,caption):
+        self.calls.append(("media_send",request_id,video_ref,caption))
+        return {"status":"ok","receipt_id":"1234"}
+
     async def execute_group_action(self, request_id, action, args):
         self.calls.append(("action", request_id, action, args))
         return {"status": "ok", "receiptId": "1234"}
@@ -206,6 +222,39 @@ async def test_group_action_catalog_and_chain():
         r=(await call("tools/call",{"name":"reply_with_image","arguments":{"request_id":request_id,"caption":"Volleyball","image_ref":ref}})).json()["result"]
         assert not r.get("isError",False),r
         assert backend.calls[-1][3]["image_ref"]==ref
+        assert {"search_gifs","search_videos","inspect_media","prepare_media_clip","send_prepared_video"}<=names
+        url="https://example.com/test.mp4"
+        for name,args in [("search_gifs",{"query":"cat"}),("search_videos",{"query":"volleyball"}),
+                          ("inspect_media",{"media_url":url}),("prepare_media_clip",{"media_url":url}),
+                          ("send_prepared_video",{"video_ref":"a"*64})]:
+            result=(await call("tools/call",{"name":name,"arguments":{"request_id":request_id,**args}})).json()["result"]
+            assert not result.get("isError",False),result
+            if name=="inspect_media":
+                assert any(c["type"]=="image" for c in result["content"])
+        assert backend.calls[-2]==("media_prepare",request_id,url,0,None,"mp4")
+        assert backend.calls[-1]==("media_send",request_id,"a"*64,"")
+
+
+@pytest.mark.asyncio
+async def test_media_preview_fallback_returns_exact_verified_rendition():
+    from types import SimpleNamespace
+    class FallbackBackend(Backend):
+        async def discover_media(self,request_id,query,kind,limit):
+            return {"status":"ok","candidates":[{"media_url":"https://example.com/original.webm",
+                "variants":[{"url":"https://example.com/rendition.webm"}]}]}
+        async def inspect_media(self,request_id,media_url,max_frames=9):
+            if media_url.endswith("original.webm"):
+                raise BridgeError("media_unavailable","Original unavailable.",422)
+            return await super().inspect_media(request_id,media_url,max_frames)
+    backend=FallbackBackend()
+    backend.settings=SimpleNamespace(group_only=True)
+    backend.group_action=object()
+    async with rpc_client(backend) as call:
+        result=(await call("tools/call",{"name":"search_videos","arguments":{
+            "request_id":"req_"+"a"*32,"query":"volleyball"}})).json()["result"]
+        assert not result.get("isError",False),result
+        assert result["structuredContent"]["previews"][0]["verified_media_url"]=="https://example.com/rendition.webm"
+        assert result["structuredContent"]["previews"][0]["candidate_index"]==0
 
 
 @pytest.mark.asyncio

@@ -89,6 +89,8 @@ class DotsBridge:
         self._change_sequence = 0
         self._change_event = asyncio.Event()
         self._image_previews: dict[tuple[str, str], tuple[float, bytes, str]] = {}
+        self._prepared_videos: dict[tuple[str, str], tuple[float, bytes, dict, bytes]] = {}
+        self._media_inputs: dict[tuple[str, str], tuple[float, bytes, str]] = {}
         self._has_received_handlers = False
         self._receiver = ReceivedDispatcher(
             list_received=self.list_received,
@@ -660,6 +662,84 @@ class DotsBridge:
             raise BridgeError("image_route_not_allowed", "Scheduled requests cannot search images.", 403)
         return await search_public_images(query, limit)
 
+    async def _require_media_request(self, request_id: str):
+        if not self.settings.group_only:
+            raise BridgeError("media_route_not_allowed","A live group request is required.",403)
+        await self.initialize()
+        await self.store.require_group_action_request(request_id, False)
+        request=await self.get_message(request_id)
+        if request["metadata"].get("scheduled_task"):
+            raise BridgeError("media_route_not_allowed","Scheduled requests cannot process media.",403)
+
+    async def discover_media(self, request_id: str, query: str, kind: str, limit: int) -> dict:
+        from .media_discovery import search_media
+        await self._require_media_request(request_id)
+        return await search_media(query,kind,limit)
+
+    async def inspect_media(self, request_id: str, media_url: str, max_frames: int=9) -> dict:
+        from .media_processing import inspect_bytes
+        await self._require_media_request(request_id)
+        data,mime=await self._media_input(request_id,media_url)
+        result=await inspect_bytes(data,mime,max_frames)
+        if mime=="image/gif" and len(data)<=180000:
+            result["image_ref"]=self._cache_media_image(request_id,data,mime)
+        return result
+
+    def _cache_media_image(self,request_id,data,mime):
+        now=time.monotonic()
+        for key,entry in list(self._image_previews.items()):
+            if entry[0]<=now:
+                del self._image_previews[key]
+        ref=hashlib.sha256(data).hexdigest()
+        self._image_previews[(request_id,ref)]=(now+300,data,mime)
+        while len(self._image_previews)>96:
+            del self._image_previews[next(iter(self._image_previews))]
+        return ref
+
+    async def _media_input(self,request_id,media_url):
+        from .media_processing import fetch_media
+        now=time.monotonic()
+        for key,entry in list(self._media_inputs.items()):
+            if entry[0]<=now:
+                del self._media_inputs[key]
+        key=(request_id,media_url)
+        if key in self._media_inputs:
+            _,data,mime=self._media_inputs[key]
+            return data,mime
+        data,mime=await fetch_media(media_url)
+        self._media_inputs[key]=(time.monotonic()+300,data,mime)
+        while sum(len(entry[1]) for entry in self._media_inputs.values())>32*1024*1024:
+            del self._media_inputs[next(iter(self._media_inputs))]
+        return data,mime
+
+    async def prepare_media_clip(self,request_id: str,media_url: str,start_ms: int,end_ms: int|None,output: str) -> dict:
+        from .media_processing import prepare_clip
+        await self._require_media_request(request_id)
+        data,mime=await self._media_input(request_id,media_url)
+        raw,meta,thumb=await prepare_clip(data,mime,start_ms,end_ms,output)
+        if output=="gif":
+            return {**meta,"image_ref":self._cache_media_image(request_id,raw,"image/gif"),"bytes":len(raw)}
+        ref=hashlib.sha256(raw).hexdigest()
+        now=time.monotonic()
+        for key,entry in list(self._prepared_videos.items()):
+            if entry[0]<=now:
+                del self._prepared_videos[key]
+        self._prepared_videos[(request_id,ref)]=(now+300,raw,meta,thumb)
+        while sum(len(entry[1])+len(entry[3]) for entry in self._prepared_videos.values())>32*1024*1024:
+            del self._prepared_videos[next(iter(self._prepared_videos))]
+        return {**meta,"video_ref":ref,"bytes":len(raw)}
+
+    async def send_prepared_video(self,request_id: str,video_ref: str,caption: str="") -> dict:
+        await self._require_media_request(request_id)
+        entry=self._prepared_videos.get((request_id,video_ref))
+        if not entry or entry[0]<=time.monotonic():
+            raise BridgeError("media_ref_unavailable","Prepare the video again; do not retry a previous uncertain send.",422)
+        _,raw,meta,thumb=entry
+        return await self.execute_group_action(request_id,"send_video",{
+            "base64":base64.b64encode(raw).decode("ascii"),
+            "thumbnail":"data:image/jpeg;base64,"+base64.b64encode(thumb).decode("ascii"),
+            "duration_ms":meta["duration_ms"],"width":meta["width"],"height":meta["height"],"caption":caption})
+
     async def inspect_image_candidate(self, request_id: str, image_url: str) -> tuple[bytes, str]:
         if not self.settings.group_only:
             raise BridgeError("image_route_not_allowed", "A live group request is required.", 403)
@@ -670,14 +750,7 @@ class DotsBridge:
             raise BridgeError("image_route_not_allowed", "Scheduled requests cannot inspect image candidates.", 403)
         data, mime = await read_candidate_photo(image_url)
         if len(data) <= NPC_IMAGE_MAX_BASE64 // 4 * 3:
-            now = time.monotonic()
-            for key, entry in list(self._image_previews.items()):
-                if entry[0] <= now:
-                    del self._image_previews[key]
-            key = (request_id, hashlib.sha256(data).hexdigest())
-            self._image_previews[key] = (now + 300, data, mime)
-            while len(self._image_previews) > 96:
-                del self._image_previews[next(iter(self._image_previews))]
+            self._cache_media_image(request_id,data,mime)
         logger.info("NPC image candidate inspected request=%s mime=%s bytes=%d", request_id, mime, len(data))
         return data, mime
 
@@ -727,7 +800,7 @@ class DotsBridge:
                 # Identical final-reply retries remain idempotent even after a restart.
                 previous = request.get("reply") or ""
                 prefix = f"{text.rstrip()}\n![{caption.strip()}](data:".lstrip("\n")
-                match = re.fullmatch(r"(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})\)",
+                match = re.fullmatch(r"(image/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})\)",
                                      previous[len(prefix):]) if previous.startswith(prefix) else None
                 if match:
                     try:

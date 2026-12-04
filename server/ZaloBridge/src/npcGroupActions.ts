@@ -128,8 +128,9 @@ export async function bytesFrom(args:Record<string,unknown>,mime:string,fetcher:
   const enc=args.base64,source=args.url;
   if((enc===undefined)===(source===undefined))throw new Error("media_source_invalid");
   if(typeof enc==="string"){
-    if(enc.length>750000||enc.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(enc))throw new Error("media_source_invalid");
-    const b=Buffer.from(enc,"base64");if(!b.length||b.toString("base64")!==enc)throw new Error("media_source_invalid");return b;
+    const maxEncoded=mime==="video/mp4"?Math.ceil(10*1024*1024/3)*4:750000;
+    if(enc.length>maxEncoded||enc.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(enc))throw new Error("media_source_invalid");
+    const b=Buffer.from(enc,"base64");if(!b.length||b.length>(mime==="video/mp4"?10*1024*1024:562500)||b.toString("base64")!==enc)throw new Error("media_source_invalid");return b;
   }
   if(typeof source!=="string"||source.length>1500)throw new Error("media_source_invalid");
   const url=new URL(source);
@@ -303,7 +304,7 @@ export async function executeNpcActionWithApi(api:NpcActionApi,request:NpcAction
   if(action==="send_video"||action==="send_voice"){
     const video=action==="send_video";
     if(!keys(a,video?["base64","url","thumbnail","caption","duration_ms","width","height"]:["base64","url"]))return reject("invalid_media");
-    if(video&&(!str(a.thumbnail,241000)||a.caption!==undefined&&!str(a.caption,500)||
+    if(video&&(!str(a.thumbnail,241000)||a.caption!==undefined&&(typeof a.caption!=="string"||a.caption.length>500||a.caption.includes("\0"))||
       ![a.duration_ms,a.width,a.height].every(v=>typeof v==="number"&&Number.isSafeInteger(v)&&v>0&&v<=600000)||
       Number(a.width)>4096||Number(a.height)>4096))return reject("invalid_video");
     let bytes:Buffer,thumb:Attachment|undefined;

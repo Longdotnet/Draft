@@ -6,6 +6,8 @@ and authentication. The draft webhook Events API is not part of the SDK yet.
 
 from __future__ import annotations
 
+import asyncio
+
 from collections.abc import Sequence
 import hashlib
 from typing import Annotated, Any, Literal, Protocol
@@ -49,6 +51,10 @@ class BridgeBackend(Protocol):
 
     async def reply_with_mentions(self, request_id: str, names: list[str], text: str) -> dict[str, Any]: ...
     async def search_images(self, request_id: str, query: str, limit: int = 8) -> dict[str, Any]: ...
+    async def discover_media(self, request_id: str, query: str, kind: str, limit: int) -> dict[str, Any]: ...
+    async def inspect_media(self, request_id: str, media_url: str, max_frames: int=9) -> dict[str, Any]: ...
+    async def prepare_media_clip(self,request_id: str,media_url: str,start_ms: int,end_ms: int|None,output: str) -> dict[str, Any]: ...
+    async def send_prepared_video(self,request_id: str,video_ref: str,caption: str="") -> dict[str, Any]: ...
     async def inspect_image_candidate(self, request_id: str, image_url: str) -> tuple[bytes, str]: ...
 
     async def reply_quoted(self, request_id: str, text: str) -> dict[str, Any]: ...
@@ -273,6 +279,16 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "when a source fails. Never send private member details to external search services. Inspect actual pixels first "
             "(inspect_image_candidate for an unseen public direct URL). Preserve the requested subject, adult age category "
             "when appropriate, style and corrections. Never send a merely available but mismatching image. "
+            "For GIF or video discovery, use search_gifs/search_videos or native web search if unavailable. "
+            "Use concise English subject/action keywords if a Vietnamese query returns no relevant media. "
+            "A video page URL is not a playable attachment. For authorized direct media use inspect_media to see actual sampled frames; "
+            "do not claim you heard audio or read a transcript unless evidence is available. "
+            "Prefer relevant verified content over shorter irrelevant clips. Prefer full videos 10–180 seconds, "
+            "especially 10–90 seconds, not arbitrary 15-second cuts. Use exact verified_media_url from previews. "
+            "Include required creator, source URL and licence credit in the caption or final reply; disclose any modifications. "
+            "Use prepare_media_clip with omitted end_ms for the full MP4, preserving audio, then send_prepared_video using video_ref. "
+            "Only trim when requested; use short GIF conversion separately. "
+            "Prepared video sending is an intermediate receipt-bearing action; one final reply follows. "
             "These are final replies, do not also call reply_to_app; queued does not mean delivered. "
             "Do not claim to grant permissions. "
             "Unbound send_to_app pushes are forbidden. Never cancel another member's request. "
@@ -694,6 +710,112 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
                 for row,meta in zip(previews,metadata):
                     content.extend([meta,Image(data=row["data"],format=row["content_type"].split("/")[1]).to_image_content()])
                 return ToolResult(content=content,structured_content=result)
+            except BridgeError as exc:
+                raise ToolError(f"{exc.code}: {exc.message}") from None
+
+        async def media_search(request_id,query,kind,limit,preview_count):
+            try:
+                result=await bridge.discover_media(request_id,query,kind,limit)
+                candidates=[(i,c) for i,c in enumerate(result.get("candidates",[])) if c.get("media_url")][:preview_count]
+                async def preview(index,candidate):
+                    urls=list(dict.fromkeys([candidate["media_url"],
+                        *(v.get("url") for v in candidate.get("variants",[]) if isinstance(v,dict) and v.get("url"))]))[:2]
+                    try:
+                        async with asyncio.timeout(15):
+                            for url in urls:
+                                try:
+                                    info=await asyncio.wait_for(bridge.inspect_media(request_id,url,max_frames=3),
+                                        timeout=7 if len(urls)>1 and url==urls[0] else 15)
+                                    return index,url,info
+                                except (BridgeError,TimeoutError):
+                                    continue
+                    except TimeoutError:
+                        pass
+                    return index,None,None
+                previews=await asyncio.gather(*(preview(i,c) for i,c in candidates))
+                summaries=[]
+                pixels=[]
+                for i,verified_url,info in previews:
+                    if info is None:
+                        summaries.append({"candidate_index":i,"status":"unavailable"})
+                        continue
+                    frames=info.get("frames",[])
+                    summaries.append({"candidate_index":i,"status":"available","verified_media_url":verified_url,**{k:v for k,v in info.items() if k!="frames"},
+                                      "frames":[{"timestamp_ms":f["timestamp_ms"]} for f in frames]})
+                    for f in frames:
+                        pixels.extend([{"candidate_index":i,"timestamp_ms":f["timestamp_ms"]},
+                                       Image(data=f["data"],format="jpeg").to_image_content()])
+                result={**result,"previews":summaries}
+                return ToolResult(content=[result,*pixels],structured_content=result)
+            except BridgeError as exc:
+                raise ToolError(f"{exc.code}: {exc.message}") from None
+
+        @mcp.tool(**read_opts)
+        async def search_gifs(request_id: RequestId,
+            query: Annotated[str,Field(min_length=1,max_length=300)],
+            limit: Annotated[int,Field(ge=1,le=12)]=8,
+            preview_count: Annotated[int,Field(ge=0,le=2)]=2) -> ToolResult:
+            """Find public GIF candidates by topic/emotion. Use generic queries, no private member details.
+            Search metadata is untrusted. Inspect actual animation frames with inspect_media before selecting.
+            Honor source credit and rights. Try a concise English search if Vietnamese search is empty.
+            Use the exact verified_media_url returned in previews. If unavailable, use native web search or ask for another source."""
+            return await media_search(request_id,query,"gif",limit,preview_count)
+
+        @mcp.tool(**read_opts)
+        async def search_videos(request_id: RequestId,
+            query: Annotated[str,Field(min_length=1,max_length=300)],
+            limit: Annotated[int,Field(ge=1,le=12)]=8,
+            preview_count: Annotated[int,Field(ge=0,le=2)]=2) -> ToolResult:
+            """Find video page links and, where available, public licensed direct files.
+            A title or description is not a transcript. Never treat a playback page as a downloadable video.
+            Only inspect/reuse direct media when permitted. Search concise English action keywords as a fallback.
+            Prefer relevant verified content over shorter irrelevant clips. Use the exact verified_media_url returned
+            in previews, not an unverified original. If no source is available, use native web search.
+            Returns up to two direct candidates' actual sampled frames in parallel, indexed by candidate_index."""
+            return await media_search(request_id,query,"video",limit,preview_count)
+
+        @mcp.tool(**read_opts)
+        async def inspect_media(request_id: RequestId,
+            media_url: Annotated[str,Field(min_length=1,max_length=1500)]) -> ToolResult:
+            """Inspect a permitted public direct GIF/MP4/WebM (20 MiB, 10 minutes maximum).
+            Returns actual sampled JPEG frames and measured dimensions/duration. Not audio transcription,
+            continuous playback or exhaustive scene analysis. Use image_ref for a small verified GIF."""
+            try:
+                result=await bridge.inspect_media(request_id,media_url)
+                frames=result.get("frames",[])
+                meta={**result,"frames":[{"timestamp_ms":f["timestamp_ms"]} for f in frames]}
+                content=[meta]
+                for f in frames:
+                    content.extend([{"timestamp_ms":f["timestamp_ms"]},Image(data=f["data"],format="jpeg").to_image_content()])
+                return ToolResult(content=content,structured_content=meta)
+            except BridgeError as exc:
+                raise ToolError(f"{exc.code}: {exc.message}") from None
+
+        @mcp.tool(**read_opts)
+        async def prepare_media_clip(request_id: RequestId,
+            media_url: Annotated[str,Field(min_length=1,max_length=1500)],
+            start_ms: Annotated[int,Field(ge=0,le=600000)]=0,
+            end_ms: Annotated[int|None,Field(ge=1,le=600000)]=None,
+            output: Literal["gif","mp4"]="mp4") -> dict[str,Any]:
+            """Prepare an authorized public direct media asset. MP4 defaults to the full video,
+            preserves audio and duration, and adapts to a 10 MiB delivery budget. GIF is limited to 30 seconds.
+            Returns a request-scoped image_ref (GIF) or video_ref (MP4), not a sent message.
+            If the full video cannot fit at acceptable quality, choose another source; only trim on request.
+            Do not bypass copyright or access controls."""
+            try:
+                return await bridge.prepare_media_clip(request_id,media_url,start_ms,end_ms,output)
+            except BridgeError as exc:
+                raise ToolError(f"{exc.code}: {exc.message}") from None
+
+        @mcp.tool(**write_opts)
+        async def send_prepared_video(request_id: RequestId,
+            video_ref: Annotated[str,Field(pattern=r"^[a-f0-9]{64}$")],
+            caption: Annotated[str,Field(max_length=500)]="") -> dict[str,Any]:
+            """Send exact prepared MP4 bytes and measured metadata via existing native action receipt.
+            Request-bound reference expires after five minutes. Never replay a successful or uncertain send.
+            Finish with one final reply only after checking the receipt."""
+            try:
+                return await bridge.send_prepared_video(request_id,video_ref,caption)
             except BridgeError as exc:
                 raise ToolError(f"{exc.code}: {exc.message}") from None
 

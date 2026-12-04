@@ -31,7 +31,8 @@ public sealed class NpcGroupAction(
         var action = request.Action ?? "";
         if (!Regex.IsMatch(request.RequestId ?? "", @"^req_[a-f0-9]{32}$") ||
             !(ReadActions.Contains(action) || Mutations.Contains(action)) ||
-            request.Args.ValueKind != JsonValueKind.Object || request.Args.GetRawText().Length > 1_100_000)
+            request.Args.ValueKind != JsonValueKind.Object ||
+            request.Args.GetRawText().Length > (action == "send_video" ? 14_300_000 : 1_100_000))
             return new("invalid");
         await schema.EnsureAsync(db, ct);
         var job = await db.NpcDotJobs.AsNoTracking().SingleOrDefaultAsync(x => x.RequestId == request.RequestId, ct);

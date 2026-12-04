@@ -76,8 +76,8 @@ async def read_candidate_photo(url: str, *, transport=None) -> tuple[bytes, str]
     return await _read_image(url, transport=transport, max_bytes=MAX_CANDIDATE_BYTES, public=True)
 
 
-async def public_image_target(url: str) -> tuple[httpx.URL, dict, dict]:
-    if not valid_public_image_url(url):
+async def public_image_target(url: str, *, allow_gif: bool = False) -> tuple[httpx.URL, dict, dict]:
+    if not valid_public_image_url(url, allow_gif=allow_gif):
         raise BridgeError("invalid_image", "Invalid public image URL.", 422)
     original = httpx.URL(url)
     host = original.raw_host.decode("ascii")

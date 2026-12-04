@@ -24,7 +24,7 @@ FROM mcr.microsoft.com/dotnet/aspnet:9.0 AS runtime
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends fontconfig fonts-noto-core fonts-dejavu-core python3 python3-venv \
+    && apt-get install -y --no-install-recommends fontconfig fonts-noto-core fonts-dejavu-core python3 python3-venv ffmpeg \
     && fc-cache -f \
     && fc-match "Noto Sans" | grep -qi "NotoSans" \
     && rm -rf /var/lib/apt/lists/*

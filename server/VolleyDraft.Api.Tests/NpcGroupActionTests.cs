@@ -148,13 +148,20 @@ public sealed class NpcGroupActionTests
         Assert.Equal(fail?"uncertain":"ok",(await service.ExecuteAsync(mention,ct)).Status);
         Assert.Equal(fail?"uncertain":"ok",(await service.ExecuteAsync(mention,ct)).Status);
         Assert.Equal(3,calls);
+        // Simulate prepared video transport; bytes are not sent to a real provider.
+        var videoArgs=JsonSerializer.SerializeToElement(new {base64=Convert.ToBase64String(new byte[5*1024*1024]),duration_ms=90000,width=480,height=854,thumbnail="data:image/png;base64,AA=="});
+        Assert.Equal("invalid",(await service.ExecuteAsync(new(owner.RequestId,"send_file",videoArgs),ct)).Status);
+        var video=new NpcGroupActionRequest(owner.RequestId,"send_video",videoArgs);
+        Assert.Equal(fail?"uncertain":"ok",(await service.ExecuteAsync(video,ct)).Status);
+        Assert.Equal(fail?"uncertain":"ok",(await service.ExecuteAsync(video,ct)).Status);
+        Assert.Equal(4,calls);
         var create=new NpcGroupActionRequest(owner.RequestId,"create_schedule",JsonSerializer.SerializeToElement(new {
             task="test",start_time=DateTimeOffset.UtcNow.AddMinutes(2).ToString("yyyy-MM-ddTHH:mm:sszzz"),repeat="once"}));
         var receipt=await service.ExecuteAsync(create,ct);
         Assert.Equal("ok",receipt.Status);Assert.NotNull(receipt.ReceiptId);
         Assert.Equal(receipt.ReceiptId,(await service.ExecuteAsync(create,ct)).ReceiptId);
         Assert.Equal("ok",(await service.ExecuteAsync(new(owner.RequestId,"cancel_schedule",JsonSerializer.SerializeToElement(new{schedule_id=receipt.ReceiptId})),ct)).Status);
-        Assert.Equal(3,calls);
+        Assert.Equal(4,calls);
     }
     [Theory]
     [InlineData(false,false)]

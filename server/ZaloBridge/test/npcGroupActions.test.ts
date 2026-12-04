@@ -53,6 +53,16 @@ test("video and voice use provider upload receipts rather than invented media UR
   assert.equal(uploads.length,3);
 });
 
+test("prepared video payload supports 10 MiB without expanding voice/file budgets",async()=>{
+  for(const size of [562500,562501,1024*1024,5*1024*1024,10*1024*1024]){
+    const data=Buffer.alloc(size,0x55);
+    const encoded=data.toString("base64");
+    assert.deepEqual(await bytesFrom({base64:encoded},"video/mp4"),data);
+    if(size>562500)await assert.rejects(bytesFrom({base64:encoded},"audio/mp4"),/media_source_invalid/);
+  }
+  await assert.rejects(bytesFrom({base64:Buffer.alloc(10*1024*1024+1).toString("base64")},"video/mp4"),/media_source_invalid/);
+});
+
 test("media upload receipt rejects lookalikes, credentials, plain HTTP and missing URL before native send",async()=>{
   const base64=Buffer.from("000000186674797069736f6d00000000","hex").toString("base64");
   let calls=0;
