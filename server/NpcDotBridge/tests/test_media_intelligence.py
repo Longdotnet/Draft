@@ -205,7 +205,35 @@ async def test_full_video_preserves_audio_and_duration(tmp_path,duration,shape,k
     assert meta["processing"]==("original" if kind=="mp4" else "transcoded")
     if kind=="mp4":
         assert raw==source
+        assert meta["validation"]=="packet_scan_audio_decode_sampled_video"
     print("VIDEO",duration,kind,meta["processing"],len(source),len(raw),meta["duration_ms"],meta["has_audio"])
+
+
+@pytest.mark.asyncio
+async def test_original_mp4_requires_complete_packet_scan(monkeypatch,tmp_path):
+    from dots_bridge import media_processing as media
+    async def run(*args,**kwargs):
+        return b"frame=100\nout_time_us=5000000\nprogress=end\n"
+    monkeypatch.setattr(media,"run",run)
+    with pytest.raises(BridgeError) as exc:
+        await media.validate_original_mp4(tmp_path/"source.mp4",{"duration_ms":90000})
+    assert exc.value.code=="media_clip_incomplete"
+
+
+@pytest.mark.skipif(not has_binaries(),reason="FFmpeg and FFprobe are required")
+@pytest.mark.asyncio
+async def test_original_mp4_rejects_truncated_packet_stream(tmp_path):
+    from dots_bridge.media_processing import binary
+    path=tmp_path/"source.mp4"
+    p=await asyncio.create_subprocess_exec(binary("ffmpeg"),"-v","error","-f","lavfi","-i",
+        "testsrc2=size=160x90:rate=12","-f","lavfi","-i","sine=frequency=440:sample_rate=44100",
+        "-t","5","-threads","1","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac",
+        "-movflags","+faststart",str(path),stderr=asyncio.subprocess.PIPE)
+    _,err=await p.communicate()
+    assert p.returncode==0,err
+    source=path.read_bytes()
+    with pytest.raises(BridgeError):
+        await prepare_clip(source[:len(source)*3//4],"video/mp4",0,None,"mp4")
 
 
 @pytest.mark.skipif(not has_binaries(),reason="FFmpeg and FFprobe are required")

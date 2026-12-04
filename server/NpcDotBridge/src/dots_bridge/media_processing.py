@@ -132,6 +132,30 @@ async def frame(path, mime, seconds):
         "-c:v","mjpeg","-q:v","5","-f","image2pipe","pipe:1"])
 
 
+async def validate_original_mp4(path, meta):
+    # Scan the complete container/video packet stream and decode all audio.
+    # Decode representative video frames, rather than decoding every frame
+    # before uploading a compatible, byte-identical file on a small host.
+    progress = await run("ffmpeg", ["-v","error","-xerror","-nostdin","-threads","1",
+        *input_args(path,"video/mp4"),"-map","0:v:0","-map","0:a?","-c:v","copy",
+        "-c:a","pcm_s16le","-progress","pipe:1","-nostats","-f","null","-"],timeout=25)
+    fields = dict(line.split("=",1) for line in progress.decode("ascii",errors="replace").splitlines() if "=" in line)
+    try:
+        end_ms = int(fields.get("out_time_us") or fields.get("out_time_ms") or "0") / 1000
+        if fields.get("progress") != "end" or end_ms < meta["duration_ms"] - 350 or int(fields.get("frame","0")) <= 0:
+            raise ValueError("incomplete scan")
+    except (ValueError, TypeError):
+        raise BridgeError("media_clip_incomplete","Original video packet scan was incomplete.",422) from None
+    thumb = None
+    for seconds in (0, meta["duration_ms"]*.5/1000, meta["duration_ms"]*.9/1000):
+        pixels = await frame(path,"video/mp4",seconds)
+        if not pixels.startswith(b"\xff\xd8\xff") or len(pixels)>180000:
+            raise BridgeError("media_decode_failed","Could not decode a representative video frame.",422)
+        if thumb is None:
+            thumb = pixels
+    return thumb
+
+
 async def inspect_bytes(data, mime, max_frames=9):
     if len(data) > MAX_BYTES or media_type(data) != mime:
         raise BridgeError("invalid_media","Invalid media bytes.",422)
@@ -185,11 +209,8 @@ async def prepare_clip(data, mime, start_ms, end_ms, output):
                             raise BridgeError("media_decode_failed","Could not create thumbnail.",422)
                         return data,{**meta,"processing":"original"},thumb
                     if output=="mp4" and full and mime=="video/mp4" and len(data)<=VIDEO_BUDGET and meta["codec"]=="h264" and meta["pixel_format"]=="yuv420p" and all(c=="aac" for c in meta["audio_codecs"]):
-                        await run("ffmpeg",["-v","error","-xerror","-nostdin","-threads","1",*input_args(src,mime),"-map","0:v:0","-map","0:a?","-f","null","-"],timeout=35)
-                        thumb=await frame(src,mime,0)
-                        if not thumb.startswith(b"\xff\xd8\xff") or len(thumb)>180000:
-                            raise BridgeError("media_decode_failed","Could not create thumbnail.",422)
-                        return data,{**meta,"processing":"original"},thumb
+                        thumb=await validate_original_mp4(src,meta)
+                        return data,{**meta,"processing":"original","validation":"packet_scan_audio_decode_sampled_video"},thumb
                     args=["-v","error","-nostdin","-ss",f"{start_ms/1000:.3f}","-threads","1",
                           *input_args(src,mime),"-t",f"{duration:.3f}","-map","0:v:0",
                           "-sn","-dn","-filter_threads","1"]

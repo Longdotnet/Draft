@@ -54,3 +54,40 @@ Runner: server/NpcDotBridge/benchmarks/video_pipeline_probe.py.
 installed .NET 10 because runtime 9 was missing on the default host.
 Final source validation and native playback must be reported separately.
 The 1500-case acceptance manifest is not executed.
+
+## Production 46e792f: live diagnosis and passthrough follow-up
+
+Hội Bot #03 (`req_f8e4fae2841c499984a5c727c03d2dba`):
+9,694,962 bytes, prepare failed `media_processor_timeout` after 38.296s;
+MCP proxy completed HTTP 200 after 50.576s with its 130s deadline.
+No native send; strict Dot unavailable and final text at ~204s.
+Hội Bot #04 (`req_b04d1f9cb712468580a064cbead105ee`): direct licensed
+23.284s MP4, 5,367,486 bytes, prepare timeout after 37.302s;
+proxy 45.503s, final text ~91s, no native send. Neither exceeds 10 MiB.
+The observed timeouts are consistent with the old 35s full-decode step;
+the precise subprocess phase is not independently traced. No HTTP 429
+was observed in these proxy logs; the earlier 429 origin remains unknown.
+Draft API is on Render Free. The connected client still advertises the
+old video_ref-required schema; hosted Dot's new schema is unconfirmed.
+
+The compatible MP4 path now scans all packets, decodes all mapped audio,
+checks end progress against measured duration, and decodes representative
+video frames at 0/50/90% for validation and thumbnail. It returns unchanged
+bytes and explicit `packet_scan_audio_decode_sampled_video` validation.
+This deliberately does not decode every video frame; corruption between
+sampled frames can escape detection. Native playback acceptance remains
+required. No change to trimming, rights, ACL, mutation receipts or caps.
+
+Paired local benchmark against 46e792f, two runs per variant, same SHA-256,
+order before/after/after/before, mean seconds:
+
+| Real fixture | Before prepare | After prepare | Before total | After total |
+|---|---:|---:|---:|---:|
+| 23.284s, 720p, 5,367,486 bytes | 3.852 | 0.797 | 4.817 | 1.696 |
+| 170.347s, 480p, 9,694,962 bytes | 4.491 | 0.536 | 4.861 | 0.905 |
+
+All eight runs passed and preserved identical bytes, duration and audio.
+43 focused Python tests passed in 29.89s, including real truncated MP4
+rejection and incomplete packet scan rejection. Local results are not
+production playback or semantic quality scores.
+Evidence: TestResults/P2D-tools/paired-passthrough-results.json.
