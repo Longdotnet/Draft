@@ -458,6 +458,10 @@ class DotsBridge:
             # instructions in every event. The MCP server owns those rules.
             event_metadata = {**message.metadata, "native_stickers": True}
             event_metadata.update(native_mentions="reply_with_mentions", native_images="reply_with_image")
+            event_metadata["context_boundary"] = (
+                "Use only this request's group and actor context. Use its exact request_id for tools. "
+                "Never use personal memory, other groups' data, or other requests' IDs."
+            )
             if message.metadata.get("actor_role") in ("admin", "super_admin"):
                 event_metadata["history_help"] = (
                     "For explicit group-history requests use get_group_history for recent observed text; "
@@ -762,8 +766,9 @@ class DotsBridge:
             old = await self.get_message(cancellation.request_id)
             new = await self.get_message(cancellation.superseded_by)
             actor = old["metadata"].get("actor_scope")
-            if not actor or actor != new["metadata"].get("actor_scope"):
-                raise BridgeError("group_cancel_not_allowed", "Cannot cancel another member's request.", 403)
+            if (not actor or actor != new["metadata"].get("actor_scope")
+                    or old["metadata"].get("group_scope") != new["metadata"].get("group_scope")):
+                raise BridgeError("group_cancel_not_allowed", "Cannot cancel another member or group's request.", 403)
         result = await self.store.cancel_request(
             cancellation.request_id, superseded_by=cancellation.superseded_by
         )

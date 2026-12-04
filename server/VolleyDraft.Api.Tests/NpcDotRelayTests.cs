@@ -139,6 +139,83 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         Assert.False(await relay.EnqueueAsync(follow with { MessageId="expired-follow" },ct));
     }
 
+    [Fact]
+    public async Task Same_actor_in_multiple_groups_has_independent_context_and_reply_destinations()
+    {
+        var ct = CancellationToken.None;
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        await using var db = new VolleyDraftDbContext(new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync(ct);
+        var values = Settings();
+        values["NpcDot:HostEnabled"] = "true";
+        values["NPC_DOT_API_KEY"] = new string('x', 32);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        db.Users.Add(new User { Id = "admin", Email = "multigroup@example.test" });
+        db.ZaloConnections.Add(new ZaloConnection { AdminUserId = "admin", AccountZaloId = "bot" });
+        await db.SaveChangesAsync(ct);
+        var scopeA = NpcDotRouting.Hash("bot", "group-a");
+        var scopeB = NpcDotRouting.Hash("bot", "group-b");
+        var reqA = "req_" + new string('a', 32);
+        var reqB = "req_" + new string('b', 32);
+        var reqFollowA = "req_" + new string('c', 32);
+        var reqFollowB = "req_" + new string('d', 32);
+        var subscription = "sub_" + new string('e', 64);
+        var replies = new Dictionary<string, string>();
+        var destinations = new List<(string Group, string Text)>();
+        var submissions = new HashSet<string>();
+        var remote = new DelegateHandler(async request =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                var body = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+                var meta = body.GetProperty("metadata");
+                var scope = meta.GetProperty("group_scope").GetString();
+                var group = scope == scopeA ? "group-a" : "group-b";
+                Assert.Contains(scope, new[] { scopeA, scopeB });
+                Assert.Equal(NpcDotRouting.Hash("bot", group, "owner"), meta.GetProperty("actor_scope").GetString());
+                Assert.Equal("super_admin", meta.GetProperty("actor_role").GetString());
+                Assert.True(submissions.Add(body.GetProperty("idempotency_key").GetString()!));
+                Assert.Equal("npc-group", body.GetProperty("channel").GetString());
+                Assert.Equal(System.Text.Json.JsonValueKind.Null, body.GetProperty("subscription_id").ValueKind);
+                var follow = body.GetProperty("text").GetString() == "làm lại";
+                var first = group == "group-a" ? reqA : reqB;
+                if (follow) Assert.Equal(first, meta.GetProperty("previous_request_id").GetString());
+                else Assert.False(meta.TryGetProperty("previous_request_id", out _));
+                var id = follow ? group == "group-a" ? reqFollowA : reqFollowB : first;
+                replies.Add(id, group + (follow ? " follow" : " first"));
+                return Json(new { request_id = id, channel = "npc-group", subscription_id = subscription });
+            }
+            var requestId = request.RequestUri!.Segments.Last();
+            return Json(new { request_id = requestId, channel = "npc-group", subscription_id = subscription,
+                reply_status = "replied", delivery_status = "accepted", reply = replies[requestId] });
+        });
+        using var provider = new HttpClient(new DelegateHandler(async request =>
+        {
+            var body = await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+            destinations.Add((body.GetProperty("groupId").GetString()!, body.GetProperty("message").GetString()!));
+            return Json(new { sent = true, mock = false, messageId = "receipt-" + destinations.Count });
+        })) { BaseAddress = new Uri("http://localhost:3000/") };
+        var relay = new NpcDotRelay(db, config, new ZaloCredentialProtector(config), new Factory(remote),
+            new ZaloBridgeClient(provider), new NpcDotSchema(), new NpcDotWake(), NullLogger<NpcDotRelay>.Instance);
+        var a = new NpcDotEvent("group", "bot", "group-a", "owner", "same-msg-id", "hello");
+        var b = a with { ThreadId = "group-b" };
+        Assert.True(await relay.EnqueueAsync(a, ct));
+        Assert.True(await relay.EnqueueAsync(b, ct));
+        for (var i = 0; i < 6; i++) Assert.True(await relay.RunOneAsync(ct));
+        Assert.False(await relay.RunOneAsync(ct));
+        Assert.True(await relay.EnqueueAsync(a with { MessageId = "follow", Text = "làm lại", Continuation = true }, ct));
+        Assert.True(await relay.EnqueueAsync(b with { MessageId = "follow", Text = "làm lại", Continuation = true }, ct));
+        for (var i = 0; i < 6; i++) Assert.True(await relay.RunOneAsync(ct));
+        Assert.False(await relay.RunOneAsync(ct));
+        Assert.Equal(4, submissions.Count);
+        Assert.Equal(4, destinations.Count);
+        Assert.All(destinations, sent => Assert.StartsWith(sent.Group + " ", sent.Text));
+        Assert.Contains(("group-a", "group-a follow"), destinations);
+        Assert.Contains(("group-b", "group-b follow"), destinations);
+        Assert.Equal(4, await db.NpcDotJobs.CountAsync(j => j.Status == "done" && j.LastError == null, ct));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

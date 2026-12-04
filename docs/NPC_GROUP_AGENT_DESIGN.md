@@ -78,13 +78,17 @@ Deploy the group profile as a separate service, with its own OAuth client,
 owner and application keys, storage key and PostgreSQL state namespace.
 Group-only profile accepts only npc-group events from the authenticated Draft
 app API; it rejects private channel input and unbound pushes. Group identity
-and actor identity are opaque framed hashes. The first authorized Super Admin
-turn with an active subscription durably binds that runtime to one group.
-Another group is rejected even after restart. ACL grants remain independent
-of group ID; this single-group runtime boundary is intentional until the
-platform can guarantee model-memory isolation for multiple groups. Do not
-reuse a personal Dot, personal connectors or the same group Dot across scopes.
-No automatic reset/rebinding is provided.
+and actor identity are opaque framed hashes. P0 multi-group: a real authorized
+Super Admin turn with an active subscription activates its group durably;
+previously activated groups remain available across restarts. An Admin or Member
+cannot activate a new group. Existing account-wide UID grants still apply, but
+only in activated groups, and the legacy binding is retained for rollback.
+Each event, continuation, native action, schedule and reply uses its originating
+request and group, not a model-selected destination. Cross-group continuation
+and cancellation are rejected. One group-only subscription remains in use.
+The bridge isolates application data; it cannot enforce separate hosted Dot
+model memory per group. The Dot must not use personal memory/connectors or reuse
+other groups' context. Do not treat this as a platform-level memory guarantee.
 
 ## Failure and delivery
 

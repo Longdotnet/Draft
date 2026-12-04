@@ -166,11 +166,70 @@ async def test_group_only_channel_and_scope_are_fenced_across_restart(settings, 
     bridge = DotsBridge(settings, webhook_post=callback)
     try:
         with pytest.raises(BridgeError) as exc:
-            await submit("super_admin", "b" * 64)
+            await submit("admin", "b" * 64)
         assert exc.value.code == "group_scope_not_allowed"
+        other = await submit("super_admin", "b" * 64)
+        assert other["request_id"] != first["request_id"]
+        with pytest.raises(BridgeError) as exc:
+            await bridge.cancel_request(first["request_id"], superseded_by=other["request_id"])
+        assert exc.value.code == "group_cancel_not_allowed"
         later = await submit("member", "a" * 64)
         await bridge.reply_to_app(later["request_id"], "reply")
         assert (await bridge.get_message(later["request_id"]))["reply"] == "reply"
+        assert (await submit("member", "b" * 64))["request_id"] != later["request_id"]
+        assert len(await bridge.list_subscriptions()) == 1
+    finally:
+        await bridge.close()
+
+
+async def test_multigroup_legacy_binding_concurrent_activation_and_context(settings, callback):
+    settings.group_only = True
+    bridge = DotsBridge(settings, webhook_post=callback)
+    async def send(scope, role, actor, text, **extra):
+        return await bridge.send_message(text, channel="npc-group", metadata={
+            "source": "zalo-group", "group_scope": scope, "actor_role": role,
+            "actor_scope": actor, **extra})
+    try:
+        await subscribe(bridge, channel="npc-group")
+        legacy, second, third, denied = ("a"*64, "b"*64, "c"*64, "d"*64)
+        actor = "e"*64
+        # Simulate the exact previous production schema, before any new keys.
+        await bridge.store.run(lambda db: db.execute(
+            "INSERT INTO bridge_meta VALUES ('npc_group_scope', ?)", (legacy.encode("ascii"),)))
+        await send(legacy, "member", actor, "old group")
+        for role in ("admin", "member"):
+            with pytest.raises(BridgeError) as exc:
+                await send(denied, role, actor, "must not activate")
+            assert exc.value.code == "group_scope_not_allowed"
+        owners = await asyncio.gather(
+            send(second, "super_admin", actor, "second private context"),
+            send(third, "super_admin", actor, "third private context"),
+            send(second, "super_admin", actor, "concurrent activation"))
+        await bridge.reply_to_app(owners[0]["request_id"], "second reply")
+        with pytest.raises(BridgeError) as exc:
+            await send(third, "super_admin", actor, "follow", previous_request_id=owners[0]["request_id"])
+        assert exc.value.code == "conversation_context_unavailable"
+        with pytest.raises(BridgeError) as exc:
+            await bridge.cancel_request(owners[0]["request_id"], superseded_by=owners[1]["request_id"])
+        assert exc.value.code == "group_cancel_not_allowed"
+        follow = await send(second, "super_admin", actor, "follow", previous_request_id=owners[0]["request_id"])
+        assert (await bridge.get_message(follow["request_id"]))["metadata"]["group_scope"] == second
+        await bridge.close()
+        bridge = DotsBridge(settings, webhook_post=callback)
+        await bridge.initialize()
+        scopes = (legacy, second, third)
+        # Distinct actors and groups, replies completed in reverse order.
+        requests = await asyncio.gather(*(send(scopes[i % 3], "member", f"{i:064x}", f"group-turn-{i}") for i in range(20)))
+        await asyncio.gather(*(bridge.reply_to_app(r["request_id"], r["text"]) for r in reversed(requests)))
+        for i, request in enumerate(requests):
+            result = await bridge.get_message(request["request_id"])
+            assert result["reply"] == f"group-turn-{i}"
+            assert result["metadata"]["group_scope"] == scopes[i % 3]
+        assert len({r["request_id"] for r in requests}) == 20
+        assert len(await bridge.list_subscriptions()) == 1
+        with pytest.raises(BridgeError) as exc:
+            await send(denied, "member", actor, "still denied")
+        assert exc.value.code == "group_scope_not_allowed"
     finally:
         await bridge.close()
 

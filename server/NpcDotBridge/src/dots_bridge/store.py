@@ -226,16 +226,24 @@ class Store:
 
     @staticmethod
     def _bind_group_scope(db, scope: str, is_owner: bool) -> None:
-        """Pin an isolated group runtime to its first authorized owner turn.
+        """Activate each group on an authenticated Super Admin turn.
 
-        Never rebind on restart, revocation, or a message from another group.
-        The scope is a hash supplied only by the authenticated Draft app API.
+        Preserve the original binding for existing installs and rollback.
+        Group and actor hashes come only from the authenticated Draft app API.
+        This check is inside the same transaction as subscription selection
+        and message insertion, so unsuccessful submissions cannot open groups.
         """
-        row = db.execute("SELECT value FROM bridge_meta WHERE key='npc_group_scope'").fetchone()
-        if row is None and is_owner:
-            db.execute("INSERT INTO bridge_meta VALUES ('npc_group_scope', ?)", (scope.encode("ascii"),))
-        elif row is None or row[0] != scope.encode("ascii"):
-            raise BridgeError("group_scope_not_allowed", "This Dot is not bound to this group.", 403)
+        key = "npc_group_scope:" + scope
+        encoded = scope.encode("ascii")
+        if db.execute(
+            "SELECT 1 FROM bridge_meta WHERE key=? OR (key='npc_group_scope' AND value=?)",
+            (key, encoded),
+        ).fetchone():
+            return
+        if not is_owner:
+            raise BridgeError("group_scope_not_allowed", "A Super Admin must activate this group first.", 403)
+        db.execute("INSERT INTO bridge_meta VALUES (?, ?)", (key, encoded))
+        db.execute("INSERT OR IGNORE INTO bridge_meta VALUES ('npc_group_scope', ?)", (encoded,))
 
     async def subscription(self, subscription_id: str) -> dict | None:
         def query(db):

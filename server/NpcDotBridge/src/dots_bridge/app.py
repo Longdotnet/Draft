@@ -1,6 +1,7 @@
 """ASGI composition: FastMCP owns MCP/OAuth; Starlette adds the application API."""
 
 import json
+import logging
 import secrets
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
@@ -256,6 +257,8 @@ def create_app(
         return JSONResponse({})
 
     async def bridge_error(request, exc: BridgeError):
+        if request.method == "POST" and request.url.path == "/api/messages":
+            logging.getLogger(__name__).warning("NPC submit rejected status=%s code=%s", exc.status_code, exc.code)
         headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
         return JSONResponse(
             {"code": exc.code, "message": exc.message}, exc.status_code, headers=headers
