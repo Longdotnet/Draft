@@ -90,15 +90,58 @@ function followUp(text: string): boolean {
   return /^(?:làm lại|thử lại|làm tiếp|tiếp tục|giải thích thêm|nói rõ hơn|trả lời lại|tiêu đề là|các lựa chọn là|tạo (?:poll|bình chọn)|còn (?:cái|phần|về|vụ)|vậy thì|thế còn|ý (?:mình|tui|tôi) là|không phải|nói tiếp|sửa lại|đổi thành|ví dụ nữa|tại sao vậy|sao vậy|retry|try again|continue)(?=\s|[,.!?]|$)/iu.test(text.normalize("NFC").trim());
 }
 
-function naturalInvocation(text: string): boolean {
-  const normalized = text.normalize("NFC").trim();
-  // Addressed wake phrases only: accept both the account's Bott name and
-  // common Bot/NPC aliases, including greetings in either word order.
-  // Do not turn ordinary group chatter or third-person mentions into requests.
-  return /^(?:npc|bott?)(?:\s+ơi(?=\s|[,:!?]|$)|[,:!?](?=\s|$)|$)/iu.test(normalized) ||
-    /^(?:hello|hi|hey|alo|chào|xin chào)\s*[,!]??\s+(?:npc|bott?)(?:\s+ơi)?(?:[,.!?]+|\s|$)/iu.test(normalized) ||
-    /^(?:npc|bott?)\s+(?:hello|hi|hey|alo|chào|xin chào)(?=\s|[,.!?]|$)/iu.test(normalized) ||
-    /^(?:npc|bott?)\s+(?:(?:hãy|giúp mình|giúp tui)\s+)?(?:tag|mention|réo|gọi|nhắc)\s+\S/iu.test(normalized);
+// Address detection only, not a classifier of what the AI can do. An explicit
+// vocative or politeness marker admits arbitrary requests; bare name + speech
+// is inherently ambiguous, so require an imperative/question cue and reject
+// retrospective descriptions. Preserve the original message for the Dot.
+const foldAddress = (s:string) => s.toLowerCase().normalize("NFD").replace(/\p{M}/gu,"")
+  .replace(/đ/gu,"d").replace(/\s+/gu," ").trim();
+const addressName = /^(?:npc|bott?)(?=\s|[,!:?]|$)/iu;
+const requestLead = /^(?:tag|mention|ping|reo|goi|nhac|nho nhac|tim|gui|cho|giai thich|phan tich|tra loi|noi|doc|dich|viet|sua|kiem tra|tinh|so sanh|tong hop|liet ke|tao|lap|dat|huy|binh chon|ke|lam|tu van|ve|huong dan|ho tro|chon|xem|bao|thong bao|cap nhat|thu|mo|dong|tra cuu|research|search|find|send|summarize|explain|translate|write|create|read|compare|check|tell|show|help|answer|calculate|remind|schedule|hello|hi|hey|alo|chao|xin chao|cam on|chuc|xin loi)(?=\s|[,!?]|$)/u;
+const questionLead = /^(?:ai|gi|sao|tai sao|the nao|bao nhieu|may|khi nao|o dau|biet gi|what|why|where|when|who|how|can you|could you|would you|do you)(?=\s|[?!]|$)/u;
+const questionEnd = /(?:\b(?:la gi|gi|sao|the nao|bao nhieu|may|khong|ko|k|chua|duoc khong|duoc k)\s*[?!.]*$|\?$)/u;
+export function naturalInvocation(text: string): boolean {
+  if (!text || text.length>16000 || text.includes("\0")) return false;
+  // Most group chatter never names the assistant. Avoid Unicode folding
+  // and all intent checks on that hot path.
+  if(!/(?:npc|bott?)/iu.test(text))return false;
+  const normalized=text.normalize("NFC").trim();
+  const folded=foldAddress(normalized);
+  // Explicit address at start, or greeting/vocative at end. Never match
+  // incidental names in the middle of ordinary messages.
+  if (/^(?:npc|bott?)(?:\s+oi(?=\s|[,!?:]|$)|[,!:]|$)/u.test(folded) ||
+      /^(?:hello|hi|hey|alo|chao|xin chao)\s*[,!]?\s+(?:npc|bott?)(?:\s+oi)?(?:[,.!?]+|\s|$)/u.test(folded) ||
+      /(?:^|\s)(?:npc|bott?)\s+oi[,.!?]*$/u.test(folded)) return true;
+  if(!addressName.test(normalized))return false;
+  const original=normalized.replace(addressName,"").trim();
+  const body=folded.replace(addressName,"").trim();
+  if(!body)return true;
+  // Clear first-person/polite commands are open-ended, not verb-whitelisted.
+  // "hay" without accents is also a habitual marker; require a request cue
+  // when the accent itself cannot disambiguate.
+  if(/^(?:hãy|đừng|vui lòng|please)(?=\s|$)/iu.test(original) ||
+     /^(?:giup|nho|nho ban|ho tro)\s+(?:minh|tui|toi|em|anh|chi|ban|me|us)(?=\s|$)/u.test(body) ||
+     /^khong can\s+.+\s+nua[.!]*$/u.test(body))return true;
+  if(/^hay\s+/u.test(body))return requestLead.test(body.slice(4)) &&
+    /(?:\b(?:giup|ho|di|nhe|nha)\b|[?])/.test(body);
+  // Questions addressed to Bott, including questions about its current
+  // activity. A plain status statement is not a question.
+  if(questionLead.test(body)||(/\?$/.test(body))||
+     (!/^(?:chang|khong|da|vua|se|van|bi)(?=\s|$)/u.test(body)&&questionEnd.test(body)))return true;
+  if(/^(?:da|vua|hom qua|luc nay|dang|chua|khong|bi|la|se|van|co ve|co the|cung|chang|voi|cua)(?=\s|$)/u.test(body))return false;
+  // Imperative syntax with retrospective endings is usually a report.
+  if(/\b(?:roi|xong roi|luc nay|hom qua)(?:\s+(?:nha|ne|do|a|day))?[.!]*$/u.test(body) &&
+     !/\b(?:giup|ho|di|nhe|voi|lai)\b/u.test(body))return false;
+  if(/^(?:noi rang|noi chuyen|tra loi nhu vay|nhan tin roi)(?=\s|$)/u.test(body))return false;
+  if(/^bảo\s/iu.test(original)&&!/(?:\b(?:giup|ho|nhe|voi)\b)/u.test(body))return false;
+  if(/\bla xong[.!]*$/u.test(body)&&!/(?:\b(?:giup|ho|di|nhe|voi)\b)/u.test(body))return false;
+  return requestLead.test(body);
+}
+
+// Log only classification outcomes for messages beginning with an NPC alias.
+// No message text, member IDs or group identifiers enter this diagnostic.
+export function isNpcAddressCandidate(text:unknown):boolean{
+  return typeof text==="string"&&text.length<=16000&&addressName.test(text.normalize("NFC").trim());
 }
 
 // Only Zalo's photo CDN, not arbitrary web links, can enter the image reader.

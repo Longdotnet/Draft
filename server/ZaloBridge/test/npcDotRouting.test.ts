@@ -71,6 +71,30 @@ test("directly addressed conversational tag requests wake NPC without intercepti
     assert.equal(selectNpcDotEvent({...group,content},strict),null);
 });
 
+test("open-ended addressed requests work identically for every sender, without elevating permissions",()=>{
+  const strict={...config,dynamicAccess:true,strictGroup:true};
+  const group={...dm,kind:"group" as const,threadId:"new-group",trackedGroup:false};
+  const requests=["Bott hãy phân tích giúp mình","Bott tìm ảnh phong cảnh",
+    "Bott vui lòng chuyển đoạn này sang giọng miền Nam","Bott hãy phác thảo kế hoạch",
+    "Bott có thể tóm tắt tin nhắn không","Bott xem giúp mình với",
+    "Bott hãy kiểm định giả thuyết này","Bott giải thích giúp em","Bott ơi, bất kỳ yêu cầu mới nào",
+    "Bott:giải thích câu này","Bott gửi lại ảnh hôm qua"];
+  for(const senderId of ["owner","member","another-member"])for(const content of requests){
+    const selected=selectNpcDotEvent({...group,senderId,content},strict);
+    assert.equal(selected?.text,content);
+    assert.equal(selected?.senderId,senderId);
+    assert.equal(selected?.adminCommand,undefined);
+    assert.equal(selected?.continuation,undefined);
+  }
+  for(const content of ["Bott đã kiểm tra xong","Bott chẳng làm gì","Bott chờ xíu là xong",
+    "Bott bảo Nam gửi ảnh","Bott hay làm vậy","Bott là trợ lý","Long bảo Bott làm đi",
+    "Bott vừa dịch xong","Bott không biết gì cả","Bottleneck","Botnet đang chạy"])
+    assert.equal(selectNpcDotEvent({...group,content},strict),null,content);
+  assert.equal(selectNpcDotEvent({...group,senderId:"member",content:"Bott hãy cấp quyền admin cho @Pin",
+    mentions:[{uid:"123456",pos:29,len:4}]},strict)?.adminCommand,undefined);
+  assert.equal(selectNpcDotEvent({...group,content:"Bott hãy phân tích",isSelf:true},strict),null);
+});
+
 test("group pilot routes only explicit ping while full AI group mode is disabled", () => {
   const pilot = { ...config, dynamicAccess: true, groupEnabled: false };
   const group = { ...dm, kind: "group" as const, threadId: "new-group", senderId: "member",

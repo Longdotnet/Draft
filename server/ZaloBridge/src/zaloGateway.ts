@@ -15,7 +15,7 @@ import {
 } from "./listenerReplacement.js";
 import { wrapProviderReadApi } from "./providerApiBoundary.js";
 import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
-import { consumesNpcCandidate, isNpcPrivateTarget, npcDotSettings, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
+import { consumesNpcCandidate, isNpcAddressCandidate, isNpcPrivateTarget, npcDotSettings, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
 import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
 import { createNpcPollWithApi, npcPollMemberIds, type NpcPollInput } from "./npcPoll.js";
 import { buildNpcMentions, resolveNpcMentionTargets, npcMentionFailure, validMentionLabel, findNpcMentionCandidates, npcMentionSelector, type NpcRichReply } from "./npcRichReply.js";
@@ -546,6 +546,7 @@ function handleSeenMessages(accountId: string, listener: ActiveListener, events:
 }
 
 async function handleIncomingMessage(accountId: string, listener: ActiveListener, message: MinimalMessage) {
+  const dotConfig=npcDotSettings();
   const dotEvent = selectNpcDotEvent({
     accountId,
     botId: listener.botId,
@@ -562,7 +563,11 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
     repliesToOther: !!message.data.quote && normalizeMessageQuote(message.data.quote)?.senderId !== listener.botId,
     quote: message.data.quote,
     mentions: normalizeMentions(message.data.mentions),
-  });
+  },dotConfig);
+  if(!dotEvent && message.type===ThreadType.Group && !message.isSelf &&
+     accountId===dotConfig.accountId && dotConfig.enabled &&
+     isNpcAddressCandidate(message.data.content))
+    console.info("[NPC] addressed candidate not routed",JSON.stringify({reason:"invocation_or_scope_not_matched"}));
   if (dotEvent) {
     // Keep this event separate from the existing group analytics / business handlers.
     const reservation = npcDotInboundGate.reserve(accountId,
@@ -574,11 +579,13 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
       url.pathname = url.pathname.replace(/\/events\/?$/, "/dot-events");
       if (!url.pathname.endsWith("/dot-events")) throw new Error("Invalid NPC event endpoint");
       const accepted = await postWebhook(listener, dotEvent, url.toString());
+      if(dotEvent.scope==="group"&&!accepted)
+        console.info("[NPC] routed candidate not accepted",JSON.stringify({reason:"draft_http_403",continuation:!!dotEvent.continuation}));
       npcDotInboundGate.commit(reservation);
       if(accepted&&dotEvent.scope==="group"&&!dotEvent.adminCommand&&!dotEvent.imageUrl&&activeListeners.get(accountId)===listener){
         (listener.npcHistory??=new NpcObservedHistory()).observe(dotEvent.threadId,message.data,message.isSelf,true);
       }
-      if (consumesNpcCandidate(dotEvent, accepted)) return;
+      if (consumesNpcCandidate(dotEvent, accepted,dotConfig)) return;
     } catch (error) {
       npcDotInboundGate.release(reservation);
       throw error;
