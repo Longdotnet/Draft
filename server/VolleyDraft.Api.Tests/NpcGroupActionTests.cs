@@ -14,6 +14,35 @@ namespace VolleyDraft.Api.Tests;
 public sealed class NpcGroupActionTests
 {
     [Fact]
+    public async Task Conditional_roster_uses_local_day_and_group_team_scope()
+    {
+        var ct=CancellationToken.None;
+        await using var connection=new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        await using var db=new VolleyDraftDbContext(new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync(ct);
+        db.Users.Add(new User{Id="admin",Email="roster@example.test"});
+        db.ZaloConnections.Add(new ZaloConnection{Id="conn",AdminUserId="admin",AccountZaloId="100"});
+        db.MatchSessions.AddRange(
+            new MatchSession{Id="sat",Name="T7",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="500",StartTime=DateTimeOffset.Parse("2026-12-04T18:00:00Z")},
+            new MatchSession{Id="foreign",Name="Foreign",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="501",StartTime=DateTimeOffset.Parse("2026-12-04T18:00:00Z")});
+        db.PlayerProfiles.AddRange(new PlayerProfile{Id="p1",ZaloUserId="300",DisplayName="Pin"},new PlayerProfile{Id="p2",ZaloUserId="400",DisplayName="Pin"});
+        db.SessionPlayers.AddRange(new SessionPlayer{Id="s1",SessionId="sat",PlayerProfileId="p1"},new SessionPlayer{Id="s2",SessionId="sat",PlayerProfileId="p2"});
+        db.Teams.Add(new Team{Id="team",SessionId="sat",Name="Đội 1"});
+        db.DraftSlots.Add(new DraftSlot{Id="slot",SessionId="sat",AssignedTeamId="team"});
+        db.DraftSlotPlayers.Add(new DraftSlotPlayer{DraftSlotId="slot",SessionPlayerId="s2"});
+        await db.SaveChangesAsync(ct);
+        var roster=new NpcMentionRoster(db,new NpcDotJob{AccountId="100",ThreadId="500"});
+        var list=await roster.ListAsync(JsonSerializer.SerializeToElement(new{local_date="2026-12-05"}),ct);
+        Assert.Equal("sat",Assert.Single(list.Data!.Value.GetProperty("sessions").EnumerateArray()).GetProperty("session_id").GetString());
+        var result=await roster.ResolveAsync(JsonSerializer.SerializeToElement(new{target=new{kind="roster",session_id="sat",team_id="team"},exclude_self=true}),ct);
+        Assert.Null(result.Error);
+        Assert.Equal("400",Assert.Single(result.Args.GetProperty("target").GetProperty("member_ids").EnumerateArray()).GetString());
+        Assert.Equal("session_not_verified_in_group",(await roster.ResolveAsync(JsonSerializer.SerializeToElement(new{target=new{kind="roster",session_id="foreign"}}),ct)).Error);
+        Assert.Equal("invalid_roster",(await roster.ResolveAsync(JsonSerializer.SerializeToElement(new{target=new{kind="roster",member_ids=new[]{"300"}}}),ct)).Error);
+    }
+
+    [Fact]
     public async Task Typing_only_for_active_authorized_group_turn_and_coalesces_actors()
     {
         var ct=CancellationToken.None;
@@ -115,13 +144,17 @@ public sealed class NpcGroupActionTests
         Assert.Equal(1,calls);
         Assert.Equal(fail?"uncertain":"ok",(await service.ExecuteAsync(new(owner.RequestId,"send_file",JsonSerializer.SerializeToElement(new{filename="test.txt",text="test"})),ct)).Status);
         Assert.Equal(2,calls);
+        var mention=new NpcGroupActionRequest(owner.RequestId,"send_conditional_mentions",JsonSerializer.SerializeToElement(new{target=new{kind="poll",poll_id="123",option_ids=new[]{"1"}},text="Test"}));
+        Assert.Equal(fail?"uncertain":"ok",(await service.ExecuteAsync(mention,ct)).Status);
+        Assert.Equal(fail?"uncertain":"ok",(await service.ExecuteAsync(mention,ct)).Status);
+        Assert.Equal(3,calls);
         var create=new NpcGroupActionRequest(owner.RequestId,"create_schedule",JsonSerializer.SerializeToElement(new {
             task="test",start_time=DateTimeOffset.UtcNow.AddMinutes(2).ToString("yyyy-MM-ddTHH:mm:sszzz"),repeat="once"}));
         var receipt=await service.ExecuteAsync(create,ct);
         Assert.Equal("ok",receipt.Status);Assert.NotNull(receipt.ReceiptId);
         Assert.Equal(receipt.ReceiptId,(await service.ExecuteAsync(create,ct)).ReceiptId);
         Assert.Equal("ok",(await service.ExecuteAsync(new(owner.RequestId,"cancel_schedule",JsonSerializer.SerializeToElement(new{schedule_id=receipt.ReceiptId})),ct)).Status);
-        Assert.Equal(2,calls);
+        Assert.Equal(3,calls);
     }
     [Theory]
     [InlineData(false,false)]

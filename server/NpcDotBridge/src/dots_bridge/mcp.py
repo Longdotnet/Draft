@@ -257,6 +257,15 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "Never broaden a specific audience into @all, guess UIDs or infer gender/identity from names or photos. "
             "For a clear tag-only request, use a short neutral callout without asking for extra message text. "
             "For named exclusions use the verified remaining names, not @all; @others excludes only the requester. "
+            "For conditional mentions, use list_polls and read_poll or list_group_sessions to find the actual event. "
+            "Use the local date in Asia/Ho_Chi_Minh for today, tomorrow, T7 and CN; select the correct current-week poll option, not every voter. "
+            "Use resolve_mention_targets for a read-only audience preview and send_conditional_mentions for a native tag. "
+            "Use match=all for intersection, match=any for union, match=none for nonvoters of the selected options, "
+            "exclude_option_ids for subtraction and exclude_names/exclude_self for explicit exclusions. "
+            "Roster selections use the actual session ID and optional team ID from list_group_sessions. "
+            "Do not guess members from counts or use anonymous/hidden poll results. "
+            "A conditional mention is a receipt-bearing intermediate action, so you can follow it with a requested image or other native action and one final reply. "
+            "Do not repeat the tag in the final reply. Ask only when the actual event or selection remains ambiguous. "
             "For ambiguity, offer candidates and ask for a native Zalo tag. "
             "Use reply_with_image for a native photo; for a web image request use search_images when available "
             "or native web image search. Search for the requested subject and style, use Vietnamese or English "
@@ -731,6 +740,29 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         async def read_poll(request_id: RequestId, poll_id: Annotated[str,Field(pattern=r"^[1-9]\d{0,159}$")]) -> dict[str, Any]:
             """Read current poll results after verifying the poll belongs to this group. Use an ID from list_polls or create_poll."""
             return await native(request_id,"read_poll",poll_id=poll_id)
+
+        @mcp.tool(**read_opts)
+        async def list_group_sessions(request_id: RequestId,
+            local_date: Annotated[str,Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]) -> dict[str, Any]:
+            """List actual sessions and teams in this request's group on a Vietnam local date (YYYY-MM-DD). No raw member IDs."""
+            return await native(request_id,"list_group_sessions",local_date=local_date)
+
+        @mcp.tool(**read_opts)
+        async def resolve_mention_targets(request_id: RequestId,
+            target: Annotated[dict[str,Any],Field(description="Poll: {kind: poll, poll_id, option_ids, match?: any|all|none, exclude_option_ids?: []}; roster: {kind: roster, session_id, team_id?}; names: {kind: names, names: []}. Use actual IDs from group tools.")],
+            exclude_names: Annotated[list[Annotated[str,Field(min_length=1,max_length=100)]]|None,Field(max_length=100)]=None,
+            exclude_self: bool=False) -> dict[str, Any]:
+            """Preview exact current group audience from visible poll voters, saved roster/team, or named members; apply exclusions. No notification."""
+            return await native(request_id,"resolve_mention_targets",target=target,exclude_names=exclude_names,exclude_self=exclude_self)
+
+        @mcp.tool(**write_opts)
+        async def send_conditional_mentions(request_id: RequestId,
+            target: Annotated[dict[str,Any],Field(description="Poll: {kind: poll, poll_id, option_ids, match?: any|all|none, exclude_option_ids?: []}; roster: {kind: roster, session_id, team_id?}; names: {kind: names, names: []}. Use actual IDs from group tools.")],
+            text: Annotated[str,Field(min_length=1,max_length=1000)],
+            exclude_names: Annotated[list[Annotated[str,Field(min_length=1,max_length=100)]]|None,Field(max_length=100)]=None,
+            exclude_self: bool=False) -> dict[str, Any]:
+            """Send one actual native group mention for an explicitly requested audience. Re-resolves current evidence at send time. One receipt-bearing mutation per request; may be followed by other requested actions, then one final reply. Never retry uncertain or repeat successful tags."""
+            return await native(request_id,"send_conditional_mentions",target=target,text=text,exclude_names=exclude_names,exclude_self=exclude_self)
 
         @mcp.tool(**write_opts)
         async def vote_poll(request_id: RequestId, poll_id: Annotated[str,Field(pattern=r"^[1-9]\d{0,159}$")],

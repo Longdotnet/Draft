@@ -5,7 +5,7 @@ import { npcHistoryText } from "./npcObservedHistory.js";
 import { isZaloRateLimitError, upstreamErrorCode } from "./bridgeErrors.js";
 import { isHistoryEndpointUnavailable } from "./messageHistoryLogic.js";
 
-export const npcActionKinds = ["react","quote_reply","list_polls","read_poll","vote_poll","create_reminder","list_reminders","send_file","send_video","send_voice","group_history","verify_membership","scheduled_text","permission_directory","resolve_group_members"] as const;
+export const npcActionKinds = ["react","quote_reply","list_polls","read_poll","vote_poll","create_reminder","list_reminders","send_file","send_video","send_voice","group_history","verify_membership","scheduled_text","permission_directory","resolve_group_members","resolve_mention_targets","send_conditional_mentions"] as const;
 export type NpcActionKind = typeof npcActionKinds[number];
 export type NpcAction = {accountId:string;groupId:string;actorId:string;messageId:string;action:NpcActionKind;
   args:Record<string,unknown>;allowAdmin:boolean;deadlineUnixSeconds:number};
@@ -98,6 +98,7 @@ export class NpcOriginalCache {
 function summarizePoll(raw:Record<string,unknown>){
   const p=normalizePoll(raw);
   return {poll_id:p.id,question:p.question.slice(0,200),closed:p.isClosed,multiple:p.allowMultipleChoices,
+    created_at_ms:p.createdAtUnixMs||null,updated_at_ms:p.updatedAtUnixMs||null,expires_at_ms:p.expiredAtUnixMs||null,
     anonymous:p.isAnonymous,hidden_results:p.hideVotePreview,options:p.options.slice(0,30).map(o=>({
       option_id:o.id,text:o.content.slice(0,200),...(!p.hideVotePreview?{votes:o.voteCount}:{})}))};
 }
@@ -113,6 +114,14 @@ async function groupPolls(api:NpcActionApi,groupId:string,pollBoardType:number){
     if(items.length<50){complete=true;break;}
   }
   return {polls,complete};
+}
+
+export async function readVerifiedNpcPoll(api:NpcActionApi,groupId:string,pollId:string,pollBoardType:number){
+  if(!id(pollId)||!Number.isSafeInteger(Number(pollId)))return null;
+  const {polls}=await groupPolls(api,groupId,pollBoardType);
+  if(!polls.has(pollId))return null;
+  const raw=await api.getPollDetail(Number(pollId));
+  return normalizePoll(raw).id===pollId?raw:null;
 }
 // Model media is never passed as a local filename or unchecked URL to zca-js.
 export async function bytesFrom(args:Record<string,unknown>,mime:string,fetcher:typeof fetch=fetch):Promise<Buffer>{

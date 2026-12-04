@@ -10,7 +10,7 @@ import secrets
 import time
 from contextlib import suppress
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import unicodedata
 from uuid import uuid4
@@ -474,6 +474,7 @@ class DotsBridge:
             for reserved in ("previous_turn", "earlier_turns", "task_state", "conversation_state"):
                 event_metadata.pop(reserved, None)
             event_metadata.update(native_mentions="reply_with_mentions", native_images="reply_with_image")
+            event_metadata["local_date"] = datetime.fromtimestamp(now, timezone(timedelta(hours=7))).date().isoformat()
             event_metadata["context_boundary"] = (
                 "Use only this request's group and actor context. Use its exact request_id for tools. "
                 "Never use personal memory, other groups' data, or other requests' IDs."
@@ -508,7 +509,9 @@ class DotsBridge:
                 "never guess identities from chat history, photos, gender or titles. Do not use @all as a substitute for a named or smaller audience. "
                 "For a clear tag-only request, send a short neutral callout; do not ask for message content unnecessarily. "
                 "For a previous target, use same-actor context and re-resolve names; never reuse another actor's targets. "
-                "For exclusions other than the requester, look up the directory and use only the verified remaining names, never @all."
+                "For exclusions other than the requester, look up the directory and use only the verified remaining names, never @all. "
+                "For poll/roster audiences, use list_polls or list_group_sessions with local_date, then send_conditional_mentions. "
+                "Select only the intended option/team, use explicit exclusions, and check the receipt before other requested actions."
             )
             event_metadata["chat_style"] = "Use one reply_to_app call; put distinct conversational ideas on separate lines for separate Zalo chat bubbles. Keep lists/code together."
             event_metadata["conversation_help"] = (
@@ -630,6 +633,7 @@ class DotsBridge:
         if self.group_action is None or not self.settings.group_only:
             raise BridgeError("group_action_unavailable", "Native group actions are not connected.", 503)
         allowed = {"react", "list_polls", "read_poll", "vote_poll", "create_reminder", "list_reminders", "resolve_group_members",
+                   "list_group_sessions", "resolve_mention_targets", "send_conditional_mentions",
                    "send_file", "send_video", "send_voice", "group_history",
                    "group_history_search", "group_history_coverage", "group_history_thread",
                    "create_schedule", "list_schedules", "cancel_schedule", "manage_schedule"}

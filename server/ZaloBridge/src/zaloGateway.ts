@@ -19,6 +19,8 @@ import { consumesNpcCandidate, isNpcAddressCandidate, isNpcPrivateTarget, npcDot
 import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
 import { createNpcPollWithApi, npcPollMemberIds, type NpcPollInput } from "./npcPoll.js";
 import { buildNpcMentions, resolveNpcMentionTargets, npcMentionFailure, validMentionLabel, findNpcMentionCandidates, npcMentionSelector, type NpcRichReply } from "./npcRichReply.js";
+import { parseMentionSelection, resolveConditionalMention, buildConditionalMentionMessage } from "./npcConditionalMention.js";
+import { readVerifiedNpcPoll } from "./npcGroupActions.js";
 import { executeNpcActionWithApi, NpcOriginalCache, type NpcAction, type NpcActionApi, type NpcActionResult } from "./npcGroupActions.js";
 import { NpcObservedHistory } from "./npcObservedHistory.js";
 import type {
@@ -1005,6 +1007,29 @@ export async function executeNpcGroupAction(request:NpcAction):Promise<NpcAction
     catch{return {status:"rejected",reason:"membership_directory_unavailable"};}
   }
   if(!ids.has(actorId))return {status:"rejected",reason:"actor_membership_unverified"};
+  if(request.action==="resolve_mention_targets"||request.action==="send_conditional_mentions"){
+    const sending=request.action==="send_conditional_mentions";
+    const selection=parseMentionSelection(request.args,sending);
+    if(!selection)return {status:"rejected",reason:"invalid_targets"};
+    if(!npcOriginalMessages.get(accountId,groupId,actorId,request.messageId))return {status:"rejected",reason:"original_message_unavailable"};
+    const poll=selection.target.kind==="poll"?await readVerifiedNpcPoll(api as unknown as NpcActionApi,groupId,selection.target.poll_id,Number(BoardType.Poll)):undefined;
+    if(poll===null)return {status:"rejected",reason:"poll_not_verified_in_group"};
+    const directory=await npcMentionDirectory(api,groupId,group,accountId,actorId,request.messageId,true);
+    const result=resolveConditionalMention(selection,directory.members,actorId,directory.ownId,directory.complete,directory.context,poll);
+    if(!result.ok)return {status:"rejected",reason:result.reason,data:{query:result.query}};
+    const data={count:result.members.length,members:result.members.map(m=>({name:m.displayName,is_requester:m.zaloUserId===actorId})),departed:result.departed};
+    if(activeListeners.get(accountId)!==listener||Date.now()>=deadlineUnixSeconds*1000)return {status:"rejected",reason:"request_no_longer_available"};
+    if(!sending)return {status:"ok",data};
+    if(!result.members.length)return {status:"rejected",reason:"empty_audience",data};
+    const plan=buildConditionalMentionMessage(result.members,selection.text!);
+    if(!plan)return {status:"rejected",reason:"mention_message_too_large"};
+    return zaloProviderTrafficGovernor.runWithAccount(accountId,async()=>{
+      if(activeListeners.get(accountId)!==listener||Date.now()>=deadlineUnixSeconds*1000)return {status:"rejected",reason:"request_no_longer_available"} as NpcActionResult;
+      const sent=await sendNpcRichGroupMessageWithApi(api,groupId,plan.message,plan.mentions,undefined,false,true);
+      if(!sent.mentionDelivered||!sent.messageId||!/^[1-9]\d{0,159}$/.test(sent.messageId))return {status:"uncertain",reason:"provider_receipt_missing"} as NpcActionResult;
+      return {status:"ok",receiptId:sent.messageId,data} as NpcActionResult;
+    },"npc.action.send_conditional_mentions");
+  }
   if(request.action==="resolve_group_members"){
     const {names,query}=request.args;
     if(Object.keys(request.args).some(k=>k!=="names"&&k!=="query")||

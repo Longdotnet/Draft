@@ -18,8 +18,8 @@ public sealed class NpcGroupAction(
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly HashSet<string> HistoryQueries = ["group_history_search","group_history_coverage","group_history_thread"];
-    private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules","resolve_group_members",..HistoryQueries];
-    private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule","manage_schedule"];
+    private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules","resolve_group_members","list_group_sessions","resolve_mention_targets",..HistoryQueries];
+    private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule","manage_schedule","send_conditional_mentions"];
     private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule","manage_schedule",..HistoryQueries];
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     public sealed record Receipt(string PayloadHash, string Status, string? ResultJson);
@@ -38,7 +38,7 @@ public sealed class NpcGroupAction(
         var deadline = Math.Clamp(config.GetValue("NpcDot:GroupDeadlineSeconds", 180), 30, 1800);
         if (job is null || job.Scope != "group" || job.Status != "waiting" ||
             Math.Min(job.ExpiresAt, job.CreatedAt + deadline) <= Now) return new("inactive");
-        if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal)&&(Mutations.Contains(action)||action=="resolve_group_members"))return new("forbidden");
+        if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal)&&(Mutations.Contains(action)||action is "resolve_group_members" or "resolve_mention_targets" or "list_group_sessions"))return new("forbidden");
         var incoming = new NpcDotEvent(job.Scope, job.AccountId, job.ThreadId, job.SenderId, job.MessageId, "");
         async Task<NpcDotAccess.RouteAccess?> AuthorizedAsync()
         {
@@ -51,6 +51,19 @@ public sealed class NpcGroupAction(
         }
         var access = await AuthorizedAsync();
         if (access is null) return new("forbidden");
+
+        var roster = new NpcMentionRoster(db, job);
+        async Task<NpcGroupActionResult> ForwardAsync(JsonElement args, bool allowAdmin)
+        {
+            if (action is "resolve_mention_targets" or "send_conditional_mentions")
+            {
+                var resolved = await roster.ResolveAsync(args, ct);
+                if (resolved.Error is not null) return new("rejected", Reason: resolved.Error);
+                args = resolved.Args;
+            }
+            return await zalo.ExecuteNpcGroupActionAsync(job.AccountId, job.ThreadId, job.SenderId, job.MessageId,
+                action, args, allowAdmin, Math.Min(job.ExpiresAt, job.CreatedAt+deadline), ct);
+        }
 
         if (ReadActions.Contains(action))
         {
@@ -79,8 +92,14 @@ public sealed class NpcGroupAction(
                     return history.Reason=="history_unavailable"?await ReadHistoryAsync(job,request.Args,ct):history;
                 }
                 if(action=="list_schedules")return schedules is null?new("unavailable"):await schedules.ExecuteAsync(job,action,request.Args,access.Role=="super_admin",ct);
-                return await zalo.ExecuteNpcGroupActionAsync(job.AccountId, job.ThreadId, job.SenderId, job.MessageId,
-                    action, request.Args, access.Role is "admin" or "super_admin", Math.Min(job.ExpiresAt, job.CreatedAt + deadline), ct);
+                if(action=="list_group_sessions")
+                {
+                    var membership=await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
+                        "verify_membership",JsonSerializer.SerializeToElement(new{}),false,Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct);
+                    if(membership.Status!="ok")return new("forbidden",Reason:"membership_unverified");
+                    return await roster.ListAsync(request.Args,ct);
+                }
+                return await ForwardAsync(request.Args,access.Role is "admin" or "super_admin");
             }
             catch (Exception) when (!ct.IsCancellationRequested) { return new("unavailable", Reason:"provider_read_unavailable"); }
         }
@@ -123,8 +142,7 @@ public sealed class NpcGroupAction(
             {
                 var scheduleAction=action is "create_schedule" or "cancel_schedule" or "manage_schedule";
                 result=scheduleAction?(schedules is null?new("unavailable"):await schedules.ExecuteAsync(job,action,request.Args,latest.Role=="super_admin",ct)):
-                    await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
-                    action,request.Args,latest.Role is "admin" or "super_admin",Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct);
+                    await ForwardAsync(request.Args,latest.Role is "admin" or "super_admin");
                 if (result.Status == "ok" && !Regex.IsMatch(result.ReceiptId ?? "", scheduleAction?@"^[a-f0-9]{64}$":@"^[1-9]\d{0,159}$"))
                     result = new("uncertain",Reason:"provider_receipt_missing");
                 else if(result.Status is not ("ok" or "rejected" or "uncertain" or "invalid" or "unavailable")) result=new("uncertain");

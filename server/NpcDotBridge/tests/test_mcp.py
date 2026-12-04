@@ -158,9 +158,13 @@ async def test_group_action_catalog_and_chain():
                 "get_group_history","create_scheduled_task","list_scheduled_tasks",
                 "cancel_scheduled_task","create_scheduled_action","manage_scheduled_task",
                 "resolve_group_members","inspect_image_candidate","search_images","search_group_history",
+                "list_group_sessions","resolve_mention_targets","send_conditional_mentions",
                 "get_group_history_coverage","get_group_thread"} <= names
         for name, args in [
             ("resolve_group_members", {"names":["@self","Pin"]}),
+            ("list_group_sessions", {"local_date":"2026-12-05"}),
+            ("resolve_mention_targets", {"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"exclude_self":True}),
+            ("send_conditional_mentions", {"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"text":"Nhớ mang áo đội","exclude_self":True}),
             ("get_group_history", {"hours":6,"limit":30}),
             ("search_group_history", {"hours":72,"sender":"Long","query":"sân","limit":10}),
             ("get_group_history_coverage", {}),
@@ -176,6 +180,9 @@ async def test_group_action_catalog_and_chain():
             assert not r.get("isError",False), r
         assert backend.calls == [
             ("action",request_id,"resolve_group_members",{"names":["@self","Pin"]}),
+            ("action",request_id,"list_group_sessions",{"local_date":"2026-12-05"}),
+            ("action",request_id,"resolve_mention_targets",{"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"exclude_self":True}),
+            ("action",request_id,"send_conditional_mentions",{"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"text":"Nhớ mang áo đội","exclude_self":True}),
             ("action",request_id,"group_history",{"hours":6,"limit":30}),
             ("action",request_id,"group_history_search",{"hours":72,"sender":"Long","query":"sân","kind":"text","include_bot":False,"limit":10}),
             ("action",request_id,"group_history_coverage",{}),
