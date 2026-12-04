@@ -55,6 +55,7 @@ class BridgeBackend(Protocol):
     async def inspect_media(self, request_id: str, media_url: str, max_frames: int=9) -> dict[str, Any]: ...
     async def prepare_media_clip(self,request_id: str,media_url: str,start_ms: int,end_ms: int|None,output: str) -> dict[str, Any]: ...
     async def send_prepared_video(self,request_id: str,video_ref: str,caption: str="") -> dict[str, Any]: ...
+    async def send_verified_video(self,request_id: str,media_url: str,caption: str="") -> dict[str, Any]: ...
     async def inspect_image_candidate(self, request_id: str, image_url: str) -> tuple[bytes, str]: ...
 
     async def reply_quoted(self, request_id: str, text: str) -> dict[str, Any]: ...
@@ -286,7 +287,8 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "Prefer relevant verified content over shorter irrelevant clips. Prefer full videos 10–180 seconds, "
             "especially 10–90 seconds, not arbitrary 15-second cuts. Use exact verified_media_url from previews. "
             "Include required creator, source URL and licence credit in the caption or final reply; disclose any modifications. "
-            "Use prepare_media_clip with omitted end_ms for the full MP4, preserving audio, then send_prepared_video using video_ref. "
+            "For an inspected candidate, call send_prepared_video with its exact verified_media_url as media_url: preparation and native delivery are combined. "
+            "For requested trimming use prepare_media_clip then send_prepared_video with video_ref. Never send large base64 through MCP. "
             "Only trim when requested; use short GIF conversion separately. "
             "Prepared video sending is an intermediate receipt-bearing action; one final reply follows. "
             "These are final replies, do not also call reply_to_app; queued does not mean delivered. "
@@ -809,12 +811,20 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
 
         @mcp.tool(**write_opts)
         async def send_prepared_video(request_id: RequestId,
-            video_ref: Annotated[str,Field(pattern=r"^[a-f0-9]{64}$")],
-            caption: Annotated[str,Field(max_length=500)]="") -> dict[str,Any]:
-            """Send exact prepared MP4 bytes and measured metadata via existing native action receipt.
+            video_ref: Annotated[str|None,Field(pattern=r"^[a-f0-9]{64}$")]=None,
+            caption: Annotated[str,Field(max_length=500)]="",
+            media_url: Annotated[str|None,Field(min_length=1,max_length=1500)]=None) -> dict[str,Any]:
+            """Send native MP4. Supply exactly one of video_ref or media_url.
+            Prefer media_url equal to a verified preview/inspected candidate for full-video preparation
+            and delivery in one call. A URL alone without verified request-bound bytes is rejected.
+            For explicitly trimmed clips, use the video_ref from prepare_media_clip.
             Request-bound reference expires after five minutes. Never replay a successful or uncertain send.
             Finish with one final reply only after checking the receipt."""
             try:
+                if bool(video_ref)==bool(media_url):
+                    raise BridgeError("invalid_media_source","Supply exactly one video_ref or inspected media_url.",422)
+                if media_url:
+                    return await bridge.send_verified_video(request_id,media_url,caption)
                 return await bridge.send_prepared_video(request_id,video_ref,caption)
             except BridgeError as exc:
                 raise ToolError(f"{exc.code}: {exc.message}") from None

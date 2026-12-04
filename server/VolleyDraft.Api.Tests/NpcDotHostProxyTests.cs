@@ -100,6 +100,32 @@ public sealed class NpcDotHostProxyTests
         Assert.Equal(404,context.Response.StatusCode);
     }
 
+    [Theory]
+    [InlineData("send_prepared_video", "get_current_user", true, "NpcDotHostMedia")]
+    [InlineData("prepare_media_clip", "", true, "NpcDotHostMedia")]
+    [InlineData("inspect_media", "", true, "NpcDotHostMedia")]
+    [InlineData("get_current_user", "send_prepared_video", true, "NpcDotHost")]
+    [InlineData("send_prepared_video", "", false, "NpcDotHost")]
+    public async Task Only_named_authenticated_media_calls_use_long_client(string tool, string header, bool auth, string expected)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>
+        {
+            ["NpcDot:HostEnabled"]="true", ["NPC_DOT_PUBLIC_ORIGIN"]="https://draft.example"
+        }).Build();
+        var context = new DefaultHttpContext();
+        context.Request.Path="/mcp";
+        context.Request.Method="POST";
+        context.Request.Body=new MemoryStream(Encoding.UTF8.GetBytes(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\""+tool+"\"}}"));
+        context.Request.Headers["Mcp-Name"]=header;
+        if(auth) context.Request.Headers["Authorization"]="Bearer test";
+        context.Response.Body=new MemoryStream();
+        var factory=new Factory(new Handler(_=>new HttpResponseMessage(HttpStatusCode.TooManyRequests)));
+        await NpcDotHostProxy.ForwardAsync(context,config,factory);
+        Assert.Equal(expected,factory.LastClient);
+        Assert.Equal(429,context.Response.StatusCode);
+    }
+
     [Fact]
     public async Task Disabled_host_and_non_mcp_application_routes_are_not_forwarded()
     {
@@ -125,6 +151,7 @@ public sealed class NpcDotHostProxyTests
 
     private sealed class Factory(HttpMessageHandler handler) : IHttpClientFactory
     {
-        public HttpClient CreateClient(string name) => new(handler, false);
+        public string? LastClient { get; private set; }
+        public HttpClient CreateClient(string name) { LastClient=name; return new(handler, false); }
     }
 }

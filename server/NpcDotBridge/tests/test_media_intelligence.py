@@ -139,6 +139,48 @@ def has_binaries():
     return all(os.getenv("NPC_"+name.upper()+"_PATH") or shutil.which(name) for name in ("ffmpeg","ffprobe"))
 
 
+@pytest.mark.asyncio
+async def test_budget_recovery_reencodes_full_duration_before_delivery(monkeypatch):
+    from dots_bridge import media_processing as media
+    source=b"\x1a\x45\xdf\xa3"+b"source"
+    out=b"\x00\x00\x00\x18ftypmp42"+b"encoded"
+    rates=[]
+    info={"width":480,"height":270,"duration_ms":56000,"has_audio":True,
+          "codec":"h264","pixel_format":"yuv420p","audio_codecs":["aac"],"mime":"video/mp4"}
+    async def probe(path,mime):
+        if mime=="video/webm":
+            return {**info,"mime":mime,"codec":"vp9","audio_codecs":["opus"]}
+        return {**info,"duration_ms":30000 if len(rates)==1 else 56000}
+    async def run(name,args,timeout=12):
+        assert name=="ffmpeg" and args[args.index("-t")+1]=="56.000"
+        rates.append(int(args[args.index("-b:v")+1][:-1]))
+        Path(args[-1]).write_bytes(out)
+        return b""
+    async def frame(*args):
+        return b"\xff\xd8\xfftest"
+    monkeypatch.setattr(media,"probe",probe)
+    monkeypatch.setattr(media,"run",run)
+    monkeypatch.setattr(media,"frame",frame)
+    raw,meta,_=await media.prepare_clip(source,"video/webm",0,None,"mp4")
+    assert raw==out and meta["duration_ms"]==56000 and meta["has_audio"]
+    assert len(rates)==2 and rates[1]<rates[0]
+
+
+@pytest.mark.asyncio
+async def test_group_action_http_rate_limit_remains_uncertain_without_replay(monkeypatch):
+    from dots_bridge import group_action
+    calls=[]
+    def handler(request):
+        calls.append(request.method)
+        return httpx.Response(429,headers={"Retry-After":"30"})
+    original=httpx.AsyncClient
+    monkeypatch.setattr(group_action.httpx,"AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(handler),**kwargs))
+    result=await group_action.local_group_action(8765,"A"*64)("req_"+"a"*32,"send_video",{})
+    assert result=={"status":"uncertain","reason":"action_http_429"}
+    assert calls==["POST"]
+
+
 @pytest.mark.skipif(not has_binaries(),reason="FFmpeg and FFprobe are required for real codec tests")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("duration,shape,kind",[(15,"160x90","mp4"),(90,"90x160","mp4"),(180,"160x90","mp4"),(90,"90x160","webm")])

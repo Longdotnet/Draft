@@ -15,7 +15,9 @@ def local_group_action(port: int, key: str):
                 response = await client.post(url, headers={"x-npc-action-key": key},
                     json={"requestId": request_id, "action": action, "args": args})
                 if response.status_code != 200:
-                    return {"status": "uncertain"}
+                    # Never replay a mutation on a transport error. Preserve
+                    # the HTTP status for diagnosis without logging payloads.
+                    return {"status": "uncertain", "reason": f"action_http_{response.status_code}"}
                 result = response.json()
                 status = result.get("status")
                 if status not in {"ok", "rejected", "uncertain", "inactive", "invalid", "forbidden", "unavailable", "conflict"}:
@@ -30,6 +32,6 @@ def local_group_action(port: int, key: str):
                         value["data"] = result["data"]
                 return value
         except (httpx.HTTPError, ValueError, AttributeError):
-            return {"status": "uncertain"}
+            return {"status": "uncertain", "reason": "action_transport_unavailable"}
 
     return invoke

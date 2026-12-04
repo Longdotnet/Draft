@@ -91,6 +91,7 @@ class DotsBridge:
         self._image_previews: dict[tuple[str, str], tuple[float, bytes, str]] = {}
         self._prepared_videos: dict[tuple[str, str], tuple[float, bytes, dict, bytes]] = {}
         self._media_inputs: dict[tuple[str, str], tuple[float, bytes, str]] = {}
+        self._verified_media: dict[tuple[str, str], tuple[float, str]] = {}
         self._has_received_handlers = False
         self._receiver = ReceivedDispatcher(
             list_received=self.list_received,
@@ -674,13 +675,27 @@ class DotsBridge:
     async def discover_media(self, request_id: str, query: str, kind: str, limit: int) -> dict:
         from .media_discovery import search_media
         await self._require_media_request(request_id)
-        return await search_media(query,kind,limit)
+        started=time.monotonic()
+        result=await search_media(query,kind,limit)
+        logger.info("NPC media request=%s stage=discovery status=%s candidates=%d elapsed_ms=%d",
+                    request_id,result.get("status"),len(result.get("candidates",[])),int((time.monotonic()-started)*1000))
+        return result
 
     async def inspect_media(self, request_id: str, media_url: str, max_frames: int=9) -> dict:
         from .media_processing import inspect_bytes
         await self._require_media_request(request_id)
+        started=time.monotonic()
         data,mime=await self._media_input(request_id,media_url)
         result=await inspect_bytes(data,mime,max_frames)
+        now=time.monotonic()
+        for key,entry in list(self._verified_media.items()):
+            if entry[0]<=now:
+                del self._verified_media[key]
+        self._verified_media[(request_id,media_url)]=(now+300,hashlib.sha256(data).hexdigest())
+        while len(self._verified_media)>96:
+            del self._verified_media[next(iter(self._verified_media))]
+        logger.info("NPC media request=%s stage=inspect bytes=%d duration_ms=%d elapsed_ms=%d",
+                    request_id,len(data),result["duration_ms"],int((time.monotonic()-started)*1000))
         if mime=="image/gif" and len(data)<=180000:
             result["image_ref"]=self._cache_media_image(request_id,data,mime)
         return result
@@ -713,10 +728,21 @@ class DotsBridge:
         return data,mime
 
     async def prepare_media_clip(self,request_id: str,media_url: str,start_ms: int,end_ms: int|None,output: str) -> dict:
-        from .media_processing import prepare_clip
         await self._require_media_request(request_id)
         data,mime=await self._media_input(request_id,media_url)
-        raw,meta,thumb=await prepare_clip(data,mime,start_ms,end_ms,output)
+        return await self._prepare_media_bytes(request_id,data,mime,start_ms,end_ms,output)
+
+    async def _prepare_media_bytes(self,request_id,data,mime,start_ms,end_ms,output):
+        from .media_processing import prepare_clip
+        started=time.monotonic()
+        try:
+            raw,meta,thumb=await prepare_clip(data,mime,start_ms,end_ms,output)
+        except BridgeError as exc:
+            logger.info("NPC media request=%s stage=prepare status=%s bytes=%d elapsed_ms=%d",
+                        request_id,exc.code,len(data),int((time.monotonic()-started)*1000))
+            raise
+        logger.info("NPC media request=%s stage=prepare status=ok input_bytes=%d output_bytes=%d duration_ms=%d elapsed_ms=%d",
+                    request_id,len(data),len(raw),meta["duration_ms"],int((time.monotonic()-started)*1000))
         if output=="gif":
             return {**meta,"image_ref":self._cache_media_image(request_id,raw,"image/gif"),"bytes":len(raw)}
         ref=hashlib.sha256(raw).hexdigest()
@@ -729,16 +755,33 @@ class DotsBridge:
             del self._prepared_videos[next(iter(self._prepared_videos))]
         return {**meta,"video_ref":ref,"bytes":len(raw)}
 
+    async def send_verified_video(self,request_id: str,media_url: str,caption: str="") -> dict:
+        """Prepare and send exactly the inspected bytes, without an extra model turn."""
+        await self._require_media_request(request_id)
+        key=(request_id,media_url)
+        verified=self._verified_media.get(key)
+        cached=self._media_inputs.get(key)
+        now=time.monotonic()
+        if not verified or not cached or verified[0]<=now or cached[0]<=now or hashlib.sha256(cached[1]).hexdigest()!=verified[1]:
+            raise BridgeError("media_preview_required","Inspect the candidate again; its verified bytes are no longer available.",422)
+        _,data,mime=cached
+        prepared=await self._prepare_media_bytes(request_id,data,mime,0,None,"mp4")
+        return await self.send_prepared_video(request_id,prepared["video_ref"],caption)
+
     async def send_prepared_video(self,request_id: str,video_ref: str,caption: str="") -> dict:
         await self._require_media_request(request_id)
         entry=self._prepared_videos.get((request_id,video_ref))
         if not entry or entry[0]<=time.monotonic():
             raise BridgeError("media_ref_unavailable","Prepare the video again; do not retry a previous uncertain send.",422)
         _,raw,meta,thumb=entry
-        return await self.execute_group_action(request_id,"send_video",{
+        started=time.monotonic()
+        result=await self.execute_group_action(request_id,"send_video",{
             "base64":base64.b64encode(raw).decode("ascii"),
             "thumbnail":"data:image/jpeg;base64,"+base64.b64encode(thumb).decode("ascii"),
             "duration_ms":meta["duration_ms"],"width":meta["width"],"height":meta["height"],"caption":caption})
+        logger.info("NPC media request=%s stage=send status=%s reason=%s bytes=%d elapsed_ms=%d",
+                    request_id,result.get("status"),result.get("reason"),len(raw),int((time.monotonic()-started)*1000))
+        return result
 
     async def inspect_image_candidate(self, request_id: str, image_url: str) -> tuple[bytes, str]:
         if not self.settings.group_only:

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import math
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +18,7 @@ from .npc_photo import public_image_target
 MAX_BYTES = 20 * 1024 * 1024
 MAX_DURATION = 600
 VIDEO_BUDGET = 10 * 1024 * 1024
+logger = logging.getLogger(__name__)
 MIMES = {"image/gif": "gif", "video/mp4": "mov", "video/webm": "matroska"}
 GENERIC = {"", "application/octet-stream", "binary/octet-stream"}
 _slots = asyncio.Semaphore(2)
@@ -198,7 +200,8 @@ async def prepare_clip(data, mime, start_ms, end_ms, output):
                         args+=["-an","-vf",f"fps=6,scale={w}:{h}","-loop","0","-fs","180001"]
                     else:
                         audio=96 if meta["has_audio"] else 0
-                        kbps=min(3500,int(VIDEO_BUDGET*8*.90/duration/1000)-audio)
+                        # Reserve container overhead and rate-control variance.
+                        kbps=min(3500,int(VIDEO_BUDGET*8*.82/duration/1000)-audio)
                         if kbps<140:
                             raise BridgeError("media_budget_insufficient","Full video cannot fit the delivery budget at acceptable quality.",422)
                         short_edge=720 if kbps>=1400 else 480 if kbps>=650 else 360
@@ -206,15 +209,42 @@ async def prepare_clip(data, mime, start_ms, end_ms, output):
                         w=max(2,int(meta["width"]*factor)//2*2)
                         h=max(2,int(meta["height"]*factor)//2*2)
                         args+=["-map","0:a:0?","-c:a","aac","-b:a","96k","-vf",f"scale={w}:{h}",
-                               "-c:v","libx264","-preset","veryfast","-threads","1","-pix_fmt","yuv420p",
-                               "-b:v",f"{kbps}k","-maxrate",f"{kbps}k","-bufsize",f"{2*kbps}k",
-                               "-movflags","+faststart","-fs",str(VIDEO_BUDGET+1)]
-                    await run("ffmpeg",[*args,str(dest)],timeout=70)
+                               "-c:v","libx264","-preset","veryfast","-threads","1","-pix_fmt","yuv420p"]
+                        # A size cap is only a resource fence, never a successful
+                        # truncation. If the whole encode does not fit, retry once
+                        # from the original bytes with a smaller rate.
+                        for attempt in range(2):
+                            if kbps<140:
+                                raise BridgeError("media_budget_insufficient","Full video cannot fit at acceptable quality.",422)
+                            await run("ffmpeg",[*args,"-b:v",f"{kbps}k","-maxrate",f"{kbps}k",
+                                "-bufsize",f"{2*kbps}k","-movflags","+faststart",
+                                "-fs",str(VIDEO_BUDGET+512*1024),"-y",str(dest)],timeout=70 if attempt==0 else 35)
+                            size=dest.stat().st_size
+                            try:
+                                verified=await probe(dest,"video/mp4")
+                            except BridgeError:
+                                # An interrupted mux near the output fence may
+                                # not have a readable header. Retry only this
+                                # bounded size-related failure.
+                                if size<VIDEO_BUDGET-256*1024:
+                                    raise
+                                verified={}
+                            if size<=VIDEO_BUDGET and abs(verified.get("duration_ms",0)-(end_ms-start_ms))<=350 and verified.get("has_audio")==meta["has_audio"]:
+                                break
+                            logger.info("NPC video encode budget retry attempt=%d bytes=%d duration_ms=%d expected_ms=%d",
+                                        attempt+1,size,verified.get("duration_ms",0),end_ms-start_ms)
+                            if attempt:
+                                raise BridgeError("media_budget_insufficient","Full video did not fit; try another authorized rendition without trimming.",422)
+                            kbps=int(kbps*min(.72,.82*VIDEO_BUDGET/max(size,1)))
+                        # Full video validated above; common post-check still
+                        # verifies format, duration, audio and thumbnail.
+                    if output=="gif":
+                        await run("ffmpeg",[*args,str(dest)],timeout=70)
                     limit=180000 if output=="gif" else VIDEO_BUDGET
                     raw=dest.read_bytes()
                     actual=media_type(raw)
                     if actual!=("image/gif" if output=="gif" else "video/mp4") or len(raw)>limit:
-                        raise BridgeError("media_too_large","Prepared clip exceeds delivery size; shorten it.",422)
+                        raise BridgeError("media_too_large","Prepared media exceeds the delivery budget; try another rendition.",422)
                     verified=await probe(dest,actual)
                     if abs(verified["duration_ms"]-(end_ms-start_ms))>350 or output=="mp4" and verified["has_audio"]!=meta["has_audio"]:
                         raise BridgeError("media_clip_incomplete","Encoded clip duration is incomplete.",422)

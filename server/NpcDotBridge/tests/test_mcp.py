@@ -76,6 +76,10 @@ class Backend:
         self.calls.append(("media_send",request_id,video_ref,caption))
         return {"status":"ok","receipt_id":"1234"}
 
+    async def send_verified_video(self,request_id,media_url,caption):
+        self.calls.append(("media_verified_send",request_id,media_url,caption))
+        return {"status":"ok","receipt_id":"1234"}
+
     async def execute_group_action(self, request_id, action, args):
         self.calls.append(("action", request_id, action, args))
         return {"status": "ok", "receiptId": "1234"}
@@ -233,6 +237,14 @@ async def test_group_action_catalog_and_chain():
                 assert any(c["type"]=="image" for c in result["content"])
         assert backend.calls[-2]==("media_prepare",request_id,url,0,None,"mp4")
         assert backend.calls[-1]==("media_send",request_id,"a"*64,"")
+        r=(await call("tools/call",{"name":"send_prepared_video","arguments":{
+            "request_id":request_id,"media_url":url,"caption":"Source credit"}})).json()["result"]
+        assert not r.get("isError",False),r
+        assert backend.calls[-1]==("media_verified_send",request_id,url,"Source credit")
+        for args in ({},{"media_url":url,"video_ref":"a"*64}):
+            r=(await call("tools/call",{"name":"send_prepared_video","arguments":{
+                "request_id":request_id,**args}})).json()["result"]
+            assert r.get("isError",False)
 
 
 @pytest.mark.asyncio

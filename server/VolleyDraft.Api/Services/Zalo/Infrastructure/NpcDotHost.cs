@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.RegularExpressions;
+using System.Text.Json;
 
 namespace VolleyDraft.Api.Services;
 
@@ -71,7 +72,7 @@ public static class NpcDotHostProxy
     public static bool IsRoute(PathString path) => Paths.Contains(path.Value ?? "") ||
         RequestStatus.IsMatch(path.Value ?? "");
 
-    public static async Task ForwardAsync(HttpContext context, IConfiguration config, IHttpClientFactory factory)
+    public static async Task ForwardAsync(HttpContext context, IConfiguration config, IHttpClientFactory factory, ILogger? logger = null)
     {
         if (!config.GetValue("NpcDot:HostEnabled", false))
         {
@@ -123,6 +124,10 @@ public static class NpcDotHostProxy
         var ct = context.RequestAborted;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(40));
+        var started = Stopwatch.StartNew();
+        var tool = "other";
+        var timeoutSeconds = 40;
+        var outcome = "completed";
         try
         {
             var path = requestPath == "/health/npc-dot" ? "/health" :
@@ -141,7 +146,38 @@ public static class NpcDotHostProxy
                     if (data.Length + count > max) { context.Response.StatusCode = 413; return; }
                     await data.WriteAsync(buffer.AsMemory(0, count), deadline.Token);
                 }
-                request.Content = new ByteArrayContent(data.ToArray());
+                var payload = data.ToArray();
+                // Long media calls are bounded separately. Do not trust a
+                // caller-supplied Mcp-Name header to choose the longer deadline.
+                if (requestPath is "/mcp" or "/mcp/")
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(payload);
+                        var root = doc.RootElement;
+                        if (root.ValueKind == JsonValueKind.Object &&
+                            root.TryGetProperty("method", out var method) && method.ValueKind == JsonValueKind.String &&
+                            method.GetString() == "tools/call" && root.TryGetProperty("params", out var parameters) &&
+                            parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("name", out var name) &&
+                            name.ValueKind == JsonValueKind.String)
+                        {
+                            var candidate = name.GetString() ?? "";
+                            if (Regex.IsMatch(candidate, "^[a-z_]{1,60}$", RegexOptions.CultureInvariant))
+                                tool = candidate;
+                            if (context.Request.Headers.ContainsKey("Authorization"))
+                                timeoutSeconds = candidate switch
+                                {
+                                    "inspect_media" => 65,
+                                    "prepare_media_clip" => 130,
+                                    "send_prepared_video" => 160,
+                                    _ => 40
+                                };
+                        }
+                    }
+                    catch (JsonException) { /* Upstream validates the original request. */ }
+                }
+                if (timeoutSeconds != 40) deadline.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+                request.Content = new ByteArrayContent(payload);
             }
             foreach (var header in context.Request.Headers)
             {
@@ -151,7 +187,7 @@ public static class NpcDotHostProxy
                 if (!request.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray()))
                     request.Content?.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
             }
-            using var client = factory.CreateClient("NpcDotHost");
+            using var client = factory.CreateClient(timeoutSeconds == 40 ? "NpcDotHost" : "NpcDotHostMedia");
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             context.Response.StatusCode = (int)response.StatusCode;
             foreach (var header in response.Headers.Concat(response.Content.Headers))
@@ -161,11 +197,18 @@ public static class NpcDotHostProxy
             }
             await response.Content.CopyToAsync(context.Response.Body, deadline.Token);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { outcome = "request_aborted"; }
         catch (Exception)
         {
+            outcome = deadline.IsCancellationRequested ? "proxy_timeout" : "proxy_error";
             if (!context.Response.HasStarted) context.Response.StatusCode = 503;
             else context.Abort();
+        }
+        finally
+        {
+            if (requestPath is "/mcp" or "/mcp/")
+                logger?.LogInformation("NPC MCP proxy tool={Tool} status={Status} outcome={Outcome} timeout_s={Timeout} elapsed_ms={Elapsed}",
+                    tool, context.Response.StatusCode, outcome, timeoutSeconds, started.ElapsedMilliseconds);
         }
     }
 }

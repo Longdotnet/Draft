@@ -10,6 +10,65 @@ import pytest
 from test_bridge import subscription_params
 
 
+async def test_verified_video_combines_preparation_and_send_without_cross_request_reuse(tmp_path,monkeypatch):
+    import base64
+    import json
+    import time
+    from dots_bridge import media_processing
+    raw=b"\x00\x00\x00\x18ftypmp42"+b"x"*20
+    thumb=b"\xff\xd8\xfftest"
+    downloads=[]
+    prepares=[]
+    actions=[]
+    async def download(url):
+        downloads.append(url)
+        return raw,"video/mp4"
+    async def inspect(data,mime,max_frames):
+        assert data==raw and mime=="video/mp4"
+        return {"duration_ms":90000,"has_audio":True,"frames":[{"timestamp_ms":1000,"data":thumb}]}
+    async def prepare(data,mime,start,end,output):
+        prepares.append((data,mime,start,end,output))
+        return raw,{"duration_ms":90000,"width":854,"height":480,"has_audio":True},thumb
+    async def action(request_id,name,args):
+        actions.append((request_id,name,args))
+        return {"status":"ok","receipt_id":"12345"}
+    async def callback(url,body,headers):
+        payload=json.loads(body)
+        if payload.get("type")=="verification": return httpx.Response(200,json={"challenge":payload["challenge"]})
+        return httpx.Response(202)
+    monkeypatch.setattr(media_processing,"fetch_media",download)
+    monkeypatch.setattr(media_processing,"inspect_bytes",inspect)
+    monkeypatch.setattr(media_processing,"prepare_clip",prepare)
+    settings=Settings(owner_key="o"*32,api_key="a"*32,storage_key=Fernet.generate_key().decode(),
+                      db_path=tmp_path/"verified-video.db",group_only=True)
+    bridge=DotsBridge(settings,webhook_post=callback,group_action=action)
+    meta={"source":"zalo-group","group_scope":"a"*64,"actor_role":"super_admin","actor_scope":"b"*64}
+    try:
+        await bridge.subscribe(subscription_params(channel="npc-group"),bridge.owner_user_id)
+        first=await bridge.send_message("video test",channel="npc-group",metadata=meta)
+        second=await bridge.send_message("another video",channel="npc-group",metadata={**meta,"actor_scope":"c"*64})
+        first_id=first["request_id"]
+        url="https://example.com/video.mp4"
+        with pytest.raises(BridgeError,match="Inspect the candidate again"):
+            await bridge.send_verified_video(first_id,url)
+        await bridge.inspect_media(first_id,url,max_frames=3)
+        with pytest.raises(BridgeError,match="Inspect the candidate again"):
+            await bridge.send_verified_video(second["request_id"],url)
+        result=await bridge.send_verified_video(first_id,url,"source credit")
+        assert result=={"status":"ok","receipt_id":"12345"}
+        assert downloads==[url]
+        assert prepares==[(raw,"video/mp4",0,None,"mp4")]
+        assert len(actions)==1 and actions[0][:2]==(first_id,"send_video")
+        assert base64.b64decode(actions[0][2]["base64"])==raw
+        assert actions[0][2]["duration_ms"]==90000
+        bridge._media_inputs[(first_id,url)]=(time.monotonic()+300,raw+b"changed","video/mp4")
+        with pytest.raises(BridgeError,match="Inspect the candidate again"):
+            await bridge.send_verified_video(first_id,url)
+        assert len(actions)==1
+    finally:
+        await bridge.close()
+
+
 async def test_verified_image_reference_is_request_bound_and_restart_idempotent(tmp_path,monkeypatch):
     import base64
     import hashlib

@@ -86,6 +86,8 @@ builder.Services.AddHostedService<NpcDotChangeWorker>();
 builder.Services.AddHostedService<NpcDotHost>();
 builder.Services.AddHttpClient("NpcDotHost", client => client.Timeout = TimeSpan.FromSeconds(40))
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false });
+builder.Services.AddHttpClient("NpcDotHostMedia", client => client.Timeout = TimeSpan.FromSeconds(160))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false });
 builder.Services.AddHttpClient("NpcDotBridge", client => client.Timeout = TimeSpan.FromSeconds(25))
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddScoped<SessionWaitlistService>();
@@ -301,7 +303,8 @@ app.Use(async (httpContext, next) =>
     {
         await NpcDotHostProxy.ForwardAsync(httpContext,
             httpContext.RequestServices.GetRequiredService<IConfiguration>(),
-            httpContext.RequestServices.GetRequiredService<IHttpClientFactory>());
+            httpContext.RequestServices.GetRequiredService<IHttpClientFactory>(),
+            httpContext.RequestServices.GetRequiredService<ILogger<NpcDotHost>>());
         return;
     }
     await next(httpContext);
