@@ -101,6 +101,9 @@ public sealed class NpcGroupAction(
         }
         var existing = await FindAsync();
         if (existing is not null) return Existing(existing);
+        if(await NpcConversationContext.BlockedMutationAsync(db,job.Id,action,hash,ct) is { } previous)
+            return previous.Status=="uncertain" ? new("uncertain",Reason:"previous_action_outcome_unknown")
+                : new("conflict",previous.ReceiptId,"previous_action_already_completed");
         var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "NpcDotActionReceipts" ("JobId","Action","PayloadHash","Status","ResultJson")
             SELECT {job.Id},{action},{hash},'executing',NULL

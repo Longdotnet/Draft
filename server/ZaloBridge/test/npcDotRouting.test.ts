@@ -198,6 +198,10 @@ test("strict follow-up candidate must be checked by backend; never intercept oth
   assert.equal(selectNpcDotEvent({...group,repliesToOther:true},strict),null);
   assert.equal(selectNpcDotEvent({...group,mentions:[{uid:"123",pos:0,len:2}]},strict),null);
   assert.equal(selectNpcDotEvent({...group,content:"tiếp tục chơi bóng thôi"}, {...strict,strictGroup:false}),null);
+  assert.equal(selectNpcDotEvent({...group,content:"Bott ơi, đổi giờ thành 8h nha"},strict)?.contextFollow,true);
+  assert.equal(selectNpcDotEvent({...group,content:"Bott tạo poll sân khác"},strict)?.contextFollow,undefined);
+  assert.equal(selectNpcDotEvent({...group,content:"ừ tạo đi",repliesToBot:true},strict)?.contextFollow,true);
+  assert.equal(selectNpcDotEvent({...group,content:"ừ tạo đi"},strict),null);
 });
 
 test("strict group routes only explicitly addressed photos, not unrelated media",()=>{

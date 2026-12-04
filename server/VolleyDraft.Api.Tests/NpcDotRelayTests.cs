@@ -217,6 +217,151 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData("created",true)]
+    [InlineData("uncertain",true)]
+    [InlineData("rejected",true)]
+    [InlineData("created",false)]
+    public async Task Conversation_receipts_and_recovery_are_scoped_pinned_and_not_replayed(string outcome,bool failedReply)
+    {
+        var ct=CancellationToken.None;
+        await using var connection=new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        var options=new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options;
+        await using var db=new VolleyDraftDbContext(options);
+        await db.Database.EnsureCreatedAsync(ct);
+        var settings=Settings();settings["NpcDot:HostEnabled"]="true";settings["NPC_DOT_API_KEY"]=new string('x',32);
+        var config=new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+        var schema=new NpcDotSchema();
+        db.Users.Add(new User{Id="admin",Email="conversation@example.test"});
+        db.ZaloConnections.Add(new ZaloConnection{AdminUserId="admin",AccountZaloId="bot"});
+        await db.SaveChangesAsync(ct);await schema.EnsureAsync(db,ct);
+        var firstId="req_"+new string('a',32);
+        var followId="req_"+new string('b',32);
+        var freshId="req_"+new string('c',32);
+        var sub="sub_"+new string('d',64);
+        var submissions=new List<System.Text.Json.JsonElement>();
+        using var remote=new DelegateHandler(async request=>{
+            if(request.Method==HttpMethod.Post)
+            {
+                var payload=await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+                submissions.Add(payload);
+                var text=payload.GetProperty("text").GetString();
+                var id=text=="first poll"?firstId:text=="làm tiếp đi"?followId:freshId;
+                return Json(new{request_id=id,channel="npc-group",subscription_id=sub});
+            }
+            var req=request.RequestUri!.Segments.Last();
+            var fail=req==firstId&&failedReply;
+            return Json(new{request_id=req,channel="npc-group",subscription_id=sub,
+                reply_status=fail?"expired":"replied",delivery_status=fail?"failed":"accepted",
+                reply=fail?null:"Chọn bước tiếp theo nhé.",
+                conversation_state=new{phase="awaiting_input"}});
+        });
+        int pollCalls=0, sends=0;
+        using var provider=new HttpClient(new DelegateHandler(async request=>{
+            if(request.RequestUri!.AbsolutePath=="/v1/npc-group-polls")
+            {
+                pollCalls++;
+                if(outcome=="uncertain")throw new HttpRequestException("unknown provider outcome");
+                return Json(new{created=outcome=="created",mock=false,pollId=outcome=="created"?"12345":null});
+            }
+            var payload=await request.Content!.ReadFromJsonAsync<System.Text.Json.JsonElement>(ct);
+            Assert.Equal("allowed",payload.GetProperty("groupId").GetString());
+            sends++;
+            return Json(new{sent=true,mock=false,messageId="receipt-"+sends});
+        })){BaseAddress=new Uri("http://localhost:3000/")};
+        var zalo=new ZaloBridgeClient(provider);
+        NpcDotRelay Relay(VolleyDraftDbContext context)=>new(context,config,new ZaloCredentialProtector(config),
+            new Factory(remote),zalo,schema,new NpcDotWake(),NullLogger<NpcDotRelay>.Instance);
+        var input=Group with{SenderId="owner",MessageId="first",Text="first poll"};
+        var relay=Relay(db);
+        Assert.True(await relay.EnqueueAsync(input,ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        var poll=new NpcPollAction(db,config,schema,zalo,NullLogger<NpcPollAction>.Instance);
+        var action=new NpcPollActionRequest(firstId,"Sân thứ 7",["UTE","SVH"]);
+        Assert.Equal(outcome,(await poll.ExecuteAsync(action,ct)).Status);
+        var follow=input with{MessageId="follow",Text="làm tiếp đi",Continuation=true};
+        Assert.True(await relay.EnqueueAsync(follow,ct)); // previous job still active
+        Assert.False(await relay.EnqueueAsync(follow with{ThreadId="other"},ct));
+        Assert.False(await relay.EnqueueAsync(follow with{SenderId="ungranted"},ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        if(!failedReply)
+        {
+            var expiry=await db.Database.SqlQuery<long>($"SELECT \"ExpiresAt\" AS \"Value\" FROM \"NpcDotConversationLeases\"").SingleAsync(ct);
+            Assert.InRange(expiry-DateTimeOffset.UtcNow.ToUnixTimeSeconds(),850,900);
+        }
+        await using(var reopened=new VolleyDraftDbContext(options))
+        {
+            Assert.True(await Relay(reopened).RunOneAsync(ct)); // restart at next turn
+        }
+        var metadata=submissions[1].GetProperty("metadata");
+        Assert.Equal(firstId,metadata.GetProperty("previous_request_id").GetString());
+        Assert.Equal(failedReply?"failed":"delivered",metadata.GetProperty("previous_turn_status").GetString());
+        var evidence=Assert.Single(metadata.GetProperty("previous_actions").EnumerateArray());
+        Assert.Equal("create_poll",evidence.GetProperty("action").GetString());
+        Assert.Equal(outcome,evidence.GetProperty("status").GetString());
+        if(outcome=="created")Assert.Equal("12345",evidence.GetProperty("receipt_id").GetString());
+        else Assert.False(evidence.TryGetProperty("receipt_id",out _));
+        var second=await poll.ExecuteAsync(action with{RequestId=followId},ct);
+        Assert.Equal(outcome=="created"?"conflict":outcome,second.Status);
+        Assert.Equal(outcome=="rejected"?2:1,pollCalls);
+        var followJob=await db.NpcDotJobs.AsNoTracking().SingleAsync(x=>x.RequestId==followId,ct);
+        var pinned=await NpcConversationContext.ReadPinAsync(db,followJob.Id,ct);
+        Assert.NotNull(pinned);
+        Assert.True(pinned!.Continuation);
+        Assert.Equal(firstId,pinned.PreviousRequestId);
+        Assert.Equal(pinned,await NpcConversationContext.ResolveAsync(db,followJob,true,ct),
+            new ConversationPinComparer());
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        // Explicit new requests can create a new poll; continuation is not a global ban.
+        Assert.True(await relay.EnqueueAsync(input with{MessageId="fresh",Text="new poll"},ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        var before=pollCalls;
+        Assert.Equal(outcome,(await poll.ExecuteAsync(action with{RequestId=freshId},ct)).Status);
+        Assert.Equal(before+1,pollCalls);
+    }
+
+    private sealed class ConversationPinComparer : IEqualityComparer<NpcConversationContext.Pin>
+    {
+        public bool Equals(NpcConversationContext.Pin? a,NpcConversationContext.Pin? b)=>
+            a?.PreviousRequestId==b?.PreviousRequestId && a?.PreviousStatus==b?.PreviousStatus &&
+            a?.Continuation==b?.Continuation && a?.Legacy==b?.Legacy &&
+            (a?.Actions??[]).SequenceEqual(b?.Actions??[]);
+        public int GetHashCode(NpcConversationContext.Pin value)=>value.PreviousRequestId?.GetHashCode()??0;
+    }
+
+    [Fact]
+    public async Task Queued_followup_after_unsubmitted_failure_never_reaches_dot_without_context()
+    {
+        var ct=CancellationToken.None;
+        await using var connection=new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        await using var db=new VolleyDraftDbContext(new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync(ct);
+        var values=Settings();values["NpcDot:HostEnabled"]="true";values["NPC_DOT_API_KEY"]=new string('x',32);
+        var config=new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        db.Users.Add(new User{Id="admin",Email="failed-follow@example.test"});
+        db.ZaloConnections.Add(new ZaloConnection{AdminUserId="admin",AccountZaloId="bot"});
+        await db.SaveChangesAsync(ct);
+        int submits=0,sends=0;
+        using var remote=new DelegateHandler(_=>{submits++;return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));});
+        using var provider=new HttpClient(new DelegateHandler(_=>{sends++;return Task.FromResult(Json(new{sent=true,mock=false,messageId="receipt-"+sends}));}))
+            {BaseAddress=new Uri("http://localhost:3000/")};
+        var relay=new NpcDotRelay(db,config,new ZaloCredentialProtector(config),new Factory(remote),
+            new ZaloBridgeClient(provider),new NpcDotSchema(),new NpcDotWake(),NullLogger<NpcDotRelay>.Instance);
+        var first=Group with{SenderId="owner",MessageId="first"};
+        Assert.True(await relay.EnqueueAsync(first,ct));
+        Assert.True(await relay.EnqueueAsync(first with{MessageId="follow",Text="làm tiếp đi",Continuation=true},ct));
+        for(int i=0;i<4;i++)Assert.True(await relay.RunOneAsync(ct));
+        Assert.False(await relay.RunOneAsync(ct));
+        Assert.Equal(1,submits);
+        Assert.Equal(2,sends);
+        Assert.Equal("conversation_context_unavailable",await db.NpcDotJobs.AsNoTracking().Where(x=>x.MessageId=="follow").Select(x=>x.LastError).SingleAsync(ct));
+        Assert.False(await relay.EnqueueAsync(first with{MessageId="later",Text="làm tiếp đi",Continuation=true},ct));
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
@@ -771,12 +916,14 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
     [InlineData(10, 4)]
     [InlineData(20, 1)]
     [InlineData(20, 4)]
+    [InlineData(50, 4)]
+    [InlineData(100, 4)]
     public async Task Concurrent_group_relay_benchmark(int actors, int workers)
     {
         var folder = Directory.CreateTempSubdirectory("npc-relay-");
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(actors>20?150:60));
             var ct = timeout.Token;
             var options = new DbContextOptionsBuilder<VolleyDraftDbContext>()
                 .UseSqlite($"Data Source={Path.Combine(folder.FullName, "relay.db")};Pooling=False").Options;
@@ -793,6 +940,7 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
             var duplicate = 0;
             var active = 0;
             var peak = 0;
+            var firstOverlap = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var clock = new Stopwatch();
             var subscription = "sub_" + new string('a', 64);
             using var remote = new DelegateHandler(async request =>
@@ -809,6 +957,15 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
                     int previous;
                     do { previous = Volatile.Read(ref peak); }
                     while (concurrent > previous && Interlocked.CompareExchange(ref peak, concurrent, previous) != previous);
+                    // The 100 ms simulated provider delay is shorter than
+                    // connection setup on a busy workstation. Require real
+                    // overlap of the first two workers, rather than relying
+                    // on their timing by chance. A serialized relay times out.
+                    if(workers>1)
+                    {
+                        if(concurrent>=2)firstOverlap.TrySetResult();
+                        await firstOverlap.Task.WaitAsync(TimeSpan.FromSeconds(5),ct);
+                    }
                     await Task.Delay(100, ct);
                     Interlocked.Decrement(ref active);
                     return Json(new {request_id=id, channel="npc-group", subscription_id=subscription});

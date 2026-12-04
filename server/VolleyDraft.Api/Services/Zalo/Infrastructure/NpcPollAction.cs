@@ -86,6 +86,9 @@ public sealed class NpcPollAction(
 
         var existing = await FindAsync();
         if (existing is not null) return Existing(existing);
+        if(await NpcConversationContext.BlockedMutationAsync(db,job.Id,"create_poll",payloadHash,ct) is { } previous)
+            return previous.Status=="uncertain" ? new("uncertain",Reason:"previous_action_outcome_unknown")
+                : new("conflict",previous.ReceiptId,"previous_action_already_completed");
         var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "NpcDotPollReceipts" ("JobId","PayloadHash","Status","PollId")
             SELECT {job.Id},{payloadHash},'creating',NULL

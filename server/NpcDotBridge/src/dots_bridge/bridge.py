@@ -24,6 +24,7 @@ from .models import (
     EVENT,
     EVENT_NAME,
     CancellationInput,
+    ConversationState,
     MessageInput,
     ProgressInput,
     PushInput,
@@ -392,6 +393,18 @@ class DotsBridge:
                     or not isinstance(message.metadata.get("actor_scope"), str)
                     or not re.fullmatch(r"[a-f0-9]{64}", message.metadata["actor_scope"])):
                 raise BridgeError("invalid_conversation_reference", "Invalid group conversation reference.", 422)
+            outcome = message.metadata.get("previous_turn_status", "delivered")
+            if outcome not in ("delivered", "failed", "uncertain") or (outcome != "delivered" and not previous_id):
+                raise BridgeError("invalid_conversation_reference", "Invalid prior turn outcome.", 422)
+            actions = message.metadata.get("previous_actions", [])
+            if (not isinstance(actions, list) or len(actions) > 30 or (actions and not previous_id)
+                    or any(not isinstance(a, dict) or set(a) - {"action", "status", "receipt_id"}
+                           or not isinstance(a.get("action"), str)
+                           or not re.fullmatch(r"[a-z_]{1,40}", a["action"])
+                           or a.get("status") not in ("ok", "created", "rejected", "uncertain", "invalid", "unavailable")
+                           or ("receipt_id" in a and not re.fullmatch(r"(?:[1-9]\d{0,159}|[a-f0-9]{64})", str(a["receipt_id"])))
+                           for a in actions)):
+                raise BridgeError("invalid_conversation_evidence", "Invalid prior action evidence.", 422)
         try:
             canonical = json.dumps(
                 message.model_dump(exclude={"idempotency_key"}),
@@ -457,6 +470,8 @@ class DotsBridge:
             # Send capability facts rather than repeating long behavioral
             # instructions in every event. The MCP server owns those rules.
             event_metadata = {**message.metadata, "native_stickers": True}
+            for reserved in ("previous_turn", "earlier_turns", "task_state", "conversation_state"):
+                event_metadata.pop(reserved, None)
             event_metadata.update(native_mentions="reply_with_mentions", native_images="reply_with_image")
             event_metadata["context_boundary"] = (
                 "Use only this request's group and actor context. Use its exact request_id for tools. "
@@ -493,6 +508,15 @@ class DotsBridge:
                 "For exclusions other than the requester, look up the directory and use only the verified remaining names, never @all."
             )
             event_metadata["chat_style"] = "Use one reply_to_app call; put distinct conversational ideas on separate lines for separate Zalo chat bubbles. Keep lists/code together."
+            event_metadata["conversation_help"] = (
+                "For a multi-turn task, use the optional conversation_state on the final reply_to_app: "
+                "goal, phase, intents, slots, missing and next_steps. Carry only the active group task; "
+                "update changed slots, preserve unchanged ones, reset for an explicit new task or cancellation. "
+                "This is a draft, not authority or proof. previous_actions are backend receipts; "
+                "failed/uncertain previous_turn means its reply was not confirmed delivered. "
+                "Do not repeat successful or uncertain actions merely because the final reply failed. "
+                "For ordinary chat omit conversation_state and reply directly."
+            )
             event_metadata["npc_permission_help"] = (
                 "NPC grants are managed by Super Admin directly in Zalo group via backend commands, "
                 "not MCP mutations: /dot cấp quyền member cho @Tên; /dot cấp quyền admin cho @Tên; "
@@ -643,12 +667,14 @@ class DotsBridge:
         result = await self._save_final_reply(request_id, "\0npc-quote:" + text.strip())
         return {"request_id": result["request_id"], "replied_at": result["replied_at"], "status": "queued_for_zalo_delivery"}
 
-    async def reply_to_app(self, request_id: str, text: str) -> dict:
+    async def reply_to_app(self, request_id: str, text: str, *, conversation_state: ConversationState | None = None) -> dict:
         if not isinstance(text, str) or not text.strip() or len(text) > 64000 or "\0" in text:
             raise BridgeError("invalid_reply", "Reply must contain 1–64000 characters.", 422)
         if isinstance(request_id, str) and re.fullmatch(r"req_[a-f0-9]{32}", request_id):
             logger.info("NPC latency request=%s stage=reply_tool_entered utc_ms=%d", request_id, int(time.time() * 1000))
-        return await self._save_final_reply(request_id, text)
+        if conversation_state is not None and not self.settings.group_only:
+            raise BridgeError("task_state_not_allowed", "State requires a group conversation.", 403)
+        return await self._save_final_reply(request_id, text, conversation_state=conversation_state)
 
     async def reply_with_image(self, request_id: str, caption: str, *, text: str = "",
                                image_url: str | None = None, image_base64: str | None = None,
@@ -713,7 +739,7 @@ class DotsBridge:
         result = await self._save_final_reply(request_id, "\0npc-mentions:" + payload)
         return {"request_id": result["request_id"], "replied_at": result["replied_at"], "status": "queued_for_zalo_delivery"}
 
-    async def _save_final_reply(self, request_id: str, text: str) -> dict:
+    async def _save_final_reply(self, request_id: str, text: str, *, conversation_state: ConversationState | None = None) -> dict:
         try:
             text.encode("utf-8")
         except UnicodeError:
@@ -721,7 +747,11 @@ class DotsBridge:
                 "invalid_reply", "Reply must contain valid Unicode text.", 422
             ) from None
         await self.initialize()
-        row = await self.store.save_reply(request_id, text)
+        state = json.dumps(conversation_state.model_dump(), ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":")) if conversation_state is not None else None
+        if state is not None and len(state.encode("utf-8")) > 8192:
+            raise BridgeError("invalid_task_state", "Conversation state exceeds 8 KiB.", 422)
+        row = await self.store.save_reply(request_id, text, task_state=state)
         self._receiver.notify()
         self._notify_change()
         logger.info("NPC latency request=%s stage=reply_committed utc_ms=%d", request_id, int(time.time() * 1000))

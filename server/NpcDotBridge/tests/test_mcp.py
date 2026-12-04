@@ -37,8 +37,9 @@ class Backend:
     async def get_message(self, request_id):
         return {"request_id": request_id, "text": "Hello", "metadata": {"source": "test"}}
 
-    async def reply_to_app(self, request_id, text):
-        self.calls.append(("reply", request_id, text))
+    async def reply_to_app(self, request_id, text, *, conversation_state=None):
+        self.calls.append(("reply", request_id, text) if conversation_state is None else
+                          ("reply_state", request_id, text, conversation_state.model_dump()))
         if request_id == "missing":
             raise BridgeError("message_not_found", "Unknown request.", 404)
         return {"request_id": request_id, "text": text}
@@ -113,6 +114,29 @@ async def rpc_client(backend: Backend, *, auth=None, token=None):
                 )
 
             yield call
+
+
+@pytest.mark.asyncio
+async def test_task_state_is_optional_on_existing_reply_tool():
+    from types import SimpleNamespace
+    backend=Backend()
+    backend.settings=SimpleNamespace(group_only=True)
+    request_id="req_"+"a"*32
+    async with rpc_client(backend) as call:
+        state={"goal":"Tạo poll","phase":"awaiting_input","slots":{"time":"19h"},"missing":["options"]}
+        r=(await call("tools/call",{"name":"reply_to_app","arguments":{
+            "request_id":request_id,"text":"Chọn sân nào?","conversation_state":state}})).json()["result"]
+        assert not r.get("isError",False),r
+        assert backend.calls[-1][0]=="reply_state"
+        assert backend.calls[-1][3]["slots"]=={"time":"19h"}
+        r=(await call("tools/call",{"name":"reply_to_app","arguments":{
+            "request_id":request_id,"text":"Hello"}})).json()["result"]
+        assert not r.get("isError",False),r
+        assert backend.calls[-1]==("reply",request_id,"Hello")
+        r=(await call("tools/call",{"name":"reply_to_app","arguments":{
+            "request_id":request_id,"text":"bad","conversation_state":{**state,"receipt_id":"12345"}}})).json()["result"]
+        assert r.get("isError",False),r
+        assert len(backend.calls)==2
 
 
 @pytest.mark.asyncio

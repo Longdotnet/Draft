@@ -1,6 +1,8 @@
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from typing import Annotated
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -22,6 +24,38 @@ class MessageInput(BaseModel):
     def nonempty_text(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("text must contain a non-whitespace character")
+        return value
+
+
+StateLabel = Annotated[str, Field(min_length=1, max_length=160)]
+SlotName = Annotated[str, Field(min_length=1, max_length=40)]
+SlotValue = Annotated[str, Field(min_length=1, max_length=240)]
+
+
+class ConversationState(BaseModel):
+    """Bounded draft from the agent, never authority or proof of execution."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    goal: str = Field(min_length=1, max_length=240)
+    phase: Literal["awaiting_input", "awaiting_confirmation", "in_progress",
+                   "completed", "partial", "cancelled", "failed"]
+    intents: list[StateLabel] = Field(default_factory=list, max_length=8)
+    slots: dict[SlotName, SlotValue] = Field(default_factory=dict, max_length=12)
+    missing: list[StateLabel] = Field(default_factory=list, max_length=8)
+    next_steps: list[StateLabel] = Field(default_factory=list, max_length=8)
+
+    @field_validator("goal", "intents", "slots", "missing", "next_steps")
+    @classmethod
+    def bounded_text(cls, value):
+        items = (list(value.keys()) + list(value.values()) if isinstance(value, dict)
+                 else value if isinstance(value, list) else [value])
+        for item in items:
+            if not item.strip() or any(ord(c) < 32 for c in item):
+                raise ValueError("state must contain nonempty plain text")
+            try:
+                item.encode("utf-8")
+            except UnicodeError:
+                raise ValueError("state must contain valid Unicode") from None
         return value
 
 

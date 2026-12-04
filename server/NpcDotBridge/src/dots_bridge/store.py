@@ -171,7 +171,8 @@ class Store:
                             "reply_cancelled INTEGER NOT NULL DEFAULT 0"
                         )
                 columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
-                for name, column_type in (("superseded_by", "TEXT"), ("cancelled_at", "REAL")):
+                for name, column_type in (("superseded_by", "TEXT"), ("cancelled_at", "REAL"),
+                                          ("task_state", "TEXT")):
                     if name not in columns:
                         db.execute(f"ALTER TABLE messages ADD COLUMN {name} {column_type}")
                 check = db.execute("SELECT value FROM bridge_meta WHERE key='key_check'").fetchone()
@@ -370,8 +371,15 @@ class Store:
                         (previous_id, values["subscription_id"], values["channel"]),
                     ).fetchone()
                     prior_meta = json.loads(previous["metadata"]) if previous else {}
-                    if (not previous or not previous["reply"] or not previous["replied_at"]
-                            or previous["replied_at"] < time.time() - 900
+                    outcome = metadata.get("previous_turn_status", "delivered")
+                    # Draft resolves this reference from its ordered actor queue.
+                    # A failed delivery may have committed a native action, but
+                    # its unconfirmed reply must never be represented as delivered.
+                    recovery = outcome in ("failed", "uncertain")
+                    if (not previous
+                            or (recovery and previous["created_at"] < time.time() - 900)
+                            or (not recovery and (not previous["reply"] or not previous["replied_at"]
+                                or previous["replied_at"] < time.time() - 900))
                             or not metadata.get("actor_scope")
                             or prior_meta.get("actor_scope") != metadata["actor_scope"]
                             or prior_meta.get("group_scope") != scope):
@@ -379,11 +387,15 @@ class Store:
                     # Pass only the previous delivered turn, not arbitrary
                     # group history or model memory. Treat both as data.
                     event = json.loads(values["event"])
-                    event["data"]["metadata"]["previous_turn"] = {
+                    turn = {
                         "request_id": previous_id,
                         "text": previous["text"][:3000],
-                        "reply": group_context_reply(previous["reply"]),
+                        "reply": "" if recovery else group_context_reply(previous["reply"]),
+                        "delivery_status": outcome,
                     }
+                    if not recovery and previous["task_state"]:
+                        turn["task_state"] = json.loads(previous["task_state"])
+                    event["data"]["metadata"]["previous_turn"] = turn
                     earlier = []
                     seen = {previous_id}
                     cursor = prior_meta.get("previous_request_id")
@@ -395,7 +407,15 @@ class Store:
                         if (not row or not row["reply"] or not row["replied_at"] or row["replied_at"] < time.time() - 900 or
                                 old_meta.get("actor_scope") != metadata.get("actor_scope") or old_meta.get("group_scope") != scope):
                             break
-                        earlier.append({"request_id": cursor, "text": row["text"][:1500], "reply": group_context_reply(row["reply"])[:1500]})
+                        # The link itself records whether the older reply was
+                        # confirmed. Never leak a failed turn's undelivered text.
+                        if prior_meta.get("previous_turn_status", "delivered") != "delivered":
+                            break
+                        older_turn={"request_id": cursor, "text": row["text"][:1500], "reply": group_context_reply(row["reply"])[:1500]}
+                        if row["task_state"]:
+                            older_turn["task_state"]=json.loads(row["task_state"])
+                        earlier.append(older_turn)
+                        prior_meta = old_meta
                         cursor = old_meta.get("previous_request_id")
                     if earlier:
                         event["data"]["metadata"]["earlier_turns"] = list(reversed(earlier))
@@ -459,22 +479,28 @@ class Store:
                 raise BridgeError("group_action_not_allowed", "An active authorized group request is required.", 403)
         await self.run(check)
 
-    async def save_reply(self, request_id: str, text: str) -> dict:
+    async def save_reply(self, request_id: str, text: str, *, task_state: str | None = None) -> dict:
         def save(db):
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM messages WHERE request_id=?", (request_id,)).fetchone()
             if not row:
                 raise BridgeError("message_not_found", "No matching message.", 404)
             if row["reply"] is not None:
-                if row["reply"] != text:
+                if row["reply"] != text or row["task_state"] != task_state:
                     raise BridgeError(
                         "reply_conflict", "A different final reply is already stored.", 409
                     )
                 return dict(row)
             self._require_active_request(db, row)
+            if task_state is not None:
+                metadata = json.loads(row["metadata"])
+                if (row["channel"] != "npc-group" or metadata.get("source") != "zalo-group"
+                        or metadata.get("scheduled_task")
+                        or not re.fullmatch(r"[a-f0-9]{64}", str(metadata.get("actor_scope", "")))):
+                    raise BridgeError("task_state_not_allowed", "State requires a scoped group conversation.", 403)
             db.execute(
-                "UPDATE messages SET reply=?, replied_at=? WHERE request_id=?",
-                (text, time.time(), request_id),
+                "UPDATE messages SET reply=?, replied_at=?, task_state=? WHERE request_id=?",
+                (text, time.time(), task_state, request_id),
             )
             saved = db.execute(
                 "SELECT * FROM messages WHERE request_id=?", (request_id,)
@@ -914,6 +940,11 @@ def public_message(row: dict) -> dict[str, Any]:
         result["cancelled_at"] = (
             iso8601(row["cancelled_at"]) if row["cancelled_at"] is not None else None
         )
+    if row.get("task_state"):
+        result["conversation_state"] = json.loads(row["task_state"])
+    if row["channel"] == "npc-group":
+        for reserved in ("previous_turn", "earlier_turns", "task_state", "conversation_state"):
+            result["metadata"].pop(reserved, None)
     return result
 
 

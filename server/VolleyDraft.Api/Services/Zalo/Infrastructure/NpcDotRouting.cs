@@ -5,7 +5,8 @@ using System.Text.Json;
 namespace VolleyDraft.Api.Services;
 
 public sealed record NpcDotEvent(string Scope, string AccountId, string ThreadId, string SenderId,
-    string MessageId, string Text, string? ImageUrl = null, bool AdminCommand = false, bool Continuation = false);
+    string MessageId, string Text, string? ImageUrl = null, bool AdminCommand = false, bool Continuation = false,
+    bool ContextFollow = false);
 
 public sealed record NpcDotRoute(Uri BaseUrl, string ApiKey, string Channel, string? SubscriptionId)
 {

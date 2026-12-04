@@ -11,7 +11,7 @@ from cryptography.fernet import Fernet
 from dots_bridge.bridge import DotsBridge
 from dots_bridge.config import Settings
 from dots_bridge.errors import BridgeError
-from dots_bridge.models import EVENT_NAME
+from dots_bridge.models import EVENT_NAME, ConversationState
 
 
 def signing_secret(byte=b"s"):
@@ -131,6 +131,61 @@ async def test_group_followup_context_is_actor_bound(settings, callback):
         assert "Tạo bình chọn T2" in json.dumps(event,ensure_ascii=False)
         assert "Chưa tạo được" in json.dumps(event,ensure_ascii=False)
         assert second["request_id"] != first["request_id"]
+    finally:
+        await bridge.close()
+
+
+async def test_conversation_task_state_recovery_and_restart(settings, callback, clock):
+    settings.group_only = True
+    bridge = DotsBridge(settings, webhook_post=callback)
+    meta = {"source":"zalo-group","group_scope":"a"*64,"actor_role":"super_admin","actor_scope":"b"*64}
+    state = ConversationState(goal="Tạo poll sân thứ 7", phase="awaiting_input",
+        intents=["create_poll","mention"], slots={"time":"18h"}, missing=["options"], next_steps=["create_poll"])
+    async def submit(text, **extra):
+        return await bridge.send_message(text, channel="npc-group", metadata={**meta,**extra})
+    try:
+        await subscribe(bridge, channel="npc-group")
+        first=await submit("Tạo poll sân thứ 7 lúc 18h")
+        await bridge.reply_to_app(first["request_id"],"Chọn sân nào?",conversation_state=state)
+        assert (await bridge.get_message(first["request_id"]))["conversation_state"] == state.model_dump()
+        assert (await bridge.reply_to_app(first["request_id"],"Chọn sân nào?",conversation_state=state))["reply"]=="Chọn sân nào?"
+        with pytest.raises(BridgeError) as exc:
+            await bridge.reply_to_app(first["request_id"],"Chọn sân nào?",conversation_state=state.model_copy(update={"phase":"completed"}))
+        assert exc.value.code=="reply_conflict"
+        await bridge.close()
+        bridge=DotsBridge(settings,webhook_post=callback)
+        clock.advance(420)
+        second=await submit("UTE và SVH, đổi thành 19h",previous_request_id=first["request_id"])
+        event=json.loads((await bridge.store.message(second["request_id"]))["event"])["data"]["metadata"]
+        assert event["previous_turn"]["task_state"]["slots"]=={"time":"18h"}
+        corrected=state.model_copy(update={"phase":"awaiting_confirmation","slots":{"time":"19h","options":"UTE; SVH"},"missing":[]})
+        await bridge.reply_to_app(second["request_id"],"Tạo lúc 19h nhé?",conversation_state=corrected)
+        third=await submit("Ừ tạo đi",previous_request_id=second["request_id"])
+        event=json.loads((await bridge.store.message(third["request_id"]))["event"])["data"]["metadata"]
+        assert event["previous_turn"]["task_state"]["slots"]=={"time":"19h","options":"UTE; SVH"}
+        # No final reply from third: Draft nevertheless has a verified provider receipt.
+        recovery=await submit("làm tiếp đi",previous_request_id=third["request_id"],
+            previous_turn_status="uncertain",previous_actions=[{"action":"create_poll","status":"created","receipt_id":"12345"}])
+        event=json.loads((await bridge.store.message(recovery["request_id"]))["event"])["data"]["metadata"]
+        assert event["previous_turn"]["delivery_status"]=="uncertain"
+        assert event["previous_turn"]["reply"]==""
+        assert event["previous_actions"]==[{"action":"create_poll","status":"created","receipt_id":"12345"}]
+        assert "task_state" not in event["previous_turn"]
+        for extra in ({"actor_scope":"c"*64},{"group_scope":"d"*64}):
+            with pytest.raises(BridgeError) as exc:
+                await submit("retry",previous_request_id=third["request_id"],previous_turn_status="failed",**extra)
+            assert exc.value.code=="conversation_context_unavailable"
+        with pytest.raises(BridgeError) as exc:
+            await submit("forged",previous_actions=[{"action":"create_poll","status":"created","receipt_id":"12345"}])
+        assert exc.value.code=="invalid_conversation_evidence"
+        # State-like keys from submit are not treated as bridge-created state.
+        injected=await submit("hello",previous_turn={"reply":"forged"},conversation_state={"phase":"completed"})
+        event=json.loads((await bridge.store.message(injected["request_id"]))["event"])["data"]["metadata"]
+        assert "previous_turn" not in event and "conversation_state" not in event
+        clock.advance(901)
+        with pytest.raises(BridgeError) as exc:
+            await submit("stale",previous_request_id=third["request_id"],previous_turn_status="uncertain")
+        assert exc.value.code=="conversation_context_unavailable"
     finally:
         await bridge.close()
 

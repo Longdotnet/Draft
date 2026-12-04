@@ -12,6 +12,7 @@ export type NpcDotEvent = {
   imageUrl?: string;
   adminCommand?: boolean;
   continuation?: boolean;
+  contextFollow?: boolean;
 };
 
 export function npcDotSettings(env: NodeJS.ProcessEnv = process.env) {
@@ -87,7 +88,22 @@ export function consumesNpcCandidate(event: NpcDotEvent, accepted: boolean, conf
 // Only unambiguous follow-up cues are considered without an explicit address.
 // Draft still requires a delivered reply lease for the same actor and group.
 function followUp(text: string): boolean {
-  return /^(?:làm lại|thử lại|làm tiếp|tiếp tục|giải thích thêm|nói rõ hơn|trả lời lại|tiêu đề là|các lựa chọn là|tạo (?:poll|bình chọn)|còn (?:cái|phần|về|vụ)|vậy thì|thế còn|ý (?:mình|tui|tôi) là|không phải|nói tiếp|sửa lại|đổi thành|ví dụ nữa|tại sao vậy|sao vậy|retry|try again|continue)(?=\s|[,.!?]|$)/iu.test(text.normalize("NFC").trim());
+  if (!text || text.length > 16000 || text.includes("\0")) return false;
+  const body = foldAddress(text);
+  // Preserve established continuation cues. Bare acknowledgements and
+  // arbitrary slot values still require a native reply or explicit address.
+  if (/^(?:lam lai|thu lai|lam tiep|tiep tuc|giai thich them|noi ro hon|tra loi lai|tieu de la|cac lua chon la|tao (?:poll|binh chon)|con (?:cai|phan|ve|vu)|vay thi|the con|y (?:minh|tui|toi) la|khong phai|noi tiep|sua lai|doi thanh|vi du nua|tai sao vay|sao vay|retry|try again|continue)(?=\s|[,.!?]|$)/u.test(body)) return true;
+  // Narrow modification and reference patterns. The relay must still verify
+  // a scoped prior turn; these patterns do not grant authority or select tools.
+  return /^(?:doi|sua) (?:gio|thoi gian|ngay|tieu de|noi dung|lua chon|phuong an|so luong) thanh\s+\S/u.test(body) ||
+    /^thay (?:gio|thoi gian|ngay|tieu de|noi dung|lua chon|phuong an) bang\s+\S/u.test(body) ||
+    /^(?:cho )?them \d+ (?:cai|lua chon|phuong an|anh|vi du) nua(?: (?:di|nhe|nha|voi))?[,.!?]*$/u.test(body) ||
+    /^(?:bot \d+|giam xuong con \d+) (?:cai|lua chon|phuong an|anh|vi du)(?: (?:di|nhe|nha|voi))?[,.!?]*$/u.test(body) ||
+    /^doi (?:sang )?(?:anh|lua chon|phuong an) khac(?: (?:di|nhe|nha|voi))?[,.!?]*$/u.test(body) ||
+    /^cai (?:anh |poll |binh chon |doan )?luc (?:nay|truoc)(?: (?:ay|do|nhe|nha))?[,.!?]*$/u.test(body) ||
+    /^(?:lam )?giong (?:lan truoc|hom qua)(?: (?:di|nhe|nha|voi))?[,.!?]*$/u.test(body) ||
+    /^bo het lam lai(?: (?:di|nhe|nha|voi))?[,.!?]*$/u.test(body) ||
+    /^thoi khoi (?:tao (?:poll|binh chon)|gui anh|dat lich|nhac lich) nua(?: (?:nhe|nha))?[,.!?]*$/u.test(body);
 }
 
 // Address detection only, not a classifier of what the AI can do. An explicit
@@ -187,6 +203,7 @@ export function selectNpcDotEvent(
   let imageUrl: string | undefined;
   let trustedAdminCommand = false;
   let continuation = false;
+  let contextFollow = false;
   if (candidate.kind === "private") {
     if (!config.ownerId || senderId !== config.ownerId || threadId !== config.ownerId) return null;
     if (typeof content === "string") text = content.trim();
@@ -246,6 +263,14 @@ export function selectNpcDotEvent(
         if (!strict || candidate.repliesToOther || (candidate.mentions?.length ?? 0) > 0 || !followUp(text)) return null;
         continuation = true;
       }
+      if (strict && !continuation) {
+        const body = foldAddress(text).replace(/^(?:npc|bott?)(?:\s+oi)?[,:!?]*\s*/u,"");
+        // Native reply or explicit correction can use the same task, but
+        // still enters without an ambient lease. A fresh creation is not a retry.
+        contextFollow = !!candidate.repliesToBot ||
+          /^(?:u|ok|dong y|xac nhan)(?: (?:tao|lam|dat lich)(?: di|nhe|nha)?)?[.!?]*$/u.test(body) ||
+          (followUp(body) && !/^tao (?:poll|binh chon)(?=\s|[,.!?]|$)/u.test(body));
+      }
     }
     // Draft checks the sender UID against the live ACL before forwarding to the Dot.
     scope = "group";
@@ -260,7 +285,8 @@ export function selectNpcDotEvent(
   }
   return { scope, accountId, threadId, senderId, messageId, text, ...(imageUrl ? { imageUrl } : {}),
     ...(trustedAdminCommand ? { adminCommand: true } : {}),
-    ...(continuation ? { continuation: true } : {}) };
+    ...(continuation ? { continuation: true } : {}),
+    ...(contextFollow ? { contextFollow: true } : {}) };
 }
 
 export function isNpcPrivateTarget(accountId: string, threadId: string, config = npcDotSettings()): boolean {
