@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {buildNpcMentions,normalizeNpcRichReply} from "../src/npcRichReply.js";
+import {buildNpcMentions,normalizeNpcRichReply,resolveNpcMentionTargets} from "../src/npcRichReply.js";
+import {NpcOriginalCache} from "../src/npcGroupActions.js";
 import {sendNpcRichGroupMessageWithApi} from "../src/zaloGateway.js";
 import {loadNpcDotImage} from "../src/npcDotImage.js";
 
@@ -21,6 +22,47 @@ test("native mentions resolve current names and UTF-16 spans, never model-suppli
   assert.equal(buildNpcMentions(["@all"],"hello",members,"101","103",true,false),null);
   assert.deepEqual(buildNpcMentions(["@all"],"hello",members,"101","103",false,true),{message:"@all hello",mentions:[{uid:"-1",pos:0,len:4}]});
   assert.equal(buildNpcMentions(["Pin","@all"],"hello",members,"101","103",true,true),null);
+});
+
+test("semantic names and audiences resolve to current members without guessing",()=>{
+  const people=[...members,
+    {zaloUserId:"104",displayName:"Đặng Thị Hà 🌸",zaloName:null,avatarUrl:null},
+    {zaloUserId:"105",displayName:"Minh",zaloName:null,avatarUrl:null}];
+  const context={leaderId:"101",deputyIds:["104"],rolesVerified:true,mentionedIds:["103","104","102"],quotedId:"105"};
+  const ids=(names:string[],admin=false,complete=true,ctx=context)=>
+    buildNpcMentions(names,"xin chào",people,"101","103",complete,admin,ctx)?.mentions.map(m=>m.uid);
+  assert.deepEqual(ids(["Dang Thi Ha"]),["104"]);
+  assert.deepEqual(ids(["chị Hà"]),["104"]);
+  assert.deepEqual(ids(["Minh"]),["105"]); // Not the pronoun mình.
+  assert.deepEqual(ids(["tui"]),["101"]);
+  assert.deepEqual(ids(["Long","@self","Pin","Long"]),["101","102"]);
+  assert.deepEqual(ids(["@mentioned"],false,false),["104","102"]);
+  assert.deepEqual(ids(["@quoted"],false,false),["105"]);
+  assert.deepEqual(ids(["trưởng và phó nhóm"]),["101","104"]);
+  assert.deepEqual(ids(["@deputies"]),["104"]);
+  assert.deepEqual(ids(["mọi người"],true),["-1"]);
+  assert.deepEqual(ids(["mọi người trừ tui"],true),["102","104","105"]);
+  assert.equal(ids(["mn"]),undefined);
+  assert.equal(ids(["@others"]),undefined);
+  assert.equal(ids(["@others"],true,false),undefined);
+  assert.equal(ids(["@leader"],false,true,{...context,rolesVerified:false}),undefined);
+  assert.equal(ids(["@quoted"],false,true,{...context,quotedId:"999"}),undefined);
+  assert.equal(ids(["Pin"],false,false),undefined);
+  const ambiguous=resolveNpcMentionTargets(["Ha"],[...people,{...people[3]!,zaloUserId:"106",displayName:"Lê Hà"}],"101","103",true,false);
+  assert.equal(ambiguous.ok,false);
+  if(!ambiguous.ok){assert.equal(ambiguous.reason,"ambiguous_name");assert.deepEqual(ambiguous.candidates,["Đặng Thị Hà 🌸","Lê Hà"]);}
+  const large=Array.from({length:12},(_,i)=>({zaloUserId:String(i+200),displayName:"Member "+i,zaloName:null,avatarUrl:null}));
+  assert.equal(buildNpcMentions(["@others"],"hi",[...people,...large],"101","103",true,true),null);
+});
+
+test("native mention and quote context is bound to exact original request, never another actor or group",()=>{
+  const cache=new NpcOriginalCache();
+  cache.remember("103","999","101","900",{uidFrom:"101",msgId:"900",cliMsgId:"901",msgType:"chat",ts:"1796300000000",
+    content:"@Bott tag @Pin",dName:"Thanh Long",mentions:[{uid:"103",pos:0,len:5},{uid:"102",pos:10,len:4}],
+    quote:{ownerId:"105"}});
+  assert.deepEqual(cache.mentionContext("103","999","101","900"),{mentionedIds:["103","102"],quotedId:"105"});
+  assert.deepEqual(cache.mentionContext("103","998","101","900"),{});
+  assert.deepEqual(cache.mentionContext("103","999","102","900"),{});
 });
 
 test("rich endpoint validates original request scope, size and mutually exclusive actions",()=>{

@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from dots_bridge.errors import BridgeError
-from dots_bridge.npc_photo import MAX_PHOTO_BYTES, read_photo
+from dots_bridge.npc_photo import MAX_PHOTO_BYTES, MAX_CANDIDATE_BYTES, read_photo, read_candidate_photo
 
 
 URL = "https://photo.talk.zdn.vn/example.png?token=test"
@@ -73,3 +73,24 @@ async def test_jpeg_alias_returns_canonical_mime(header):
     jpeg = b"\xff\xd8\xff\xe0test\xff\xd9"
     assert await read_photo(URL, transport=httpx.MockTransport(
         lambda _: httpx.Response(200, content=jpeg, headers={"Content-Type": header}))) == (jpeg, "image/jpeg")
+
+
+@pytest.mark.asyncio
+async def test_public_candidate_preview_returns_actual_pixels_with_bounded_origin_and_no_redirect():
+    url = "https://upload.wikimedia.org/wikipedia/commons/example.png"
+    seen=[]
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200,content=PNG,headers={"Content-Type":"image/png"})
+    assert await read_candidate_photo(url,transport=httpx.MockTransport(handler)) == (PNG,"image/png")
+    for bad in ("https://127.0.0.1/a.png","https://upload.wikimedia.org.evil.test/a.png",
+                "https://images.ctfassets.net/other/a.png","https://user@upload.wikimedia.org/a.png",
+                "https://upload.wikimedia.org:444/a.png",URL):
+        with pytest.raises(BridgeError):
+            await read_candidate_photo(bad,transport=httpx.MockTransport(handler))
+    assert seen == [url]
+    for response in (httpx.Response(302,headers={"Location":"https://127.0.0.1/a.png"}),
+        httpx.Response(200,content=PNG,headers={"Content-Type":"text/html"}),
+        httpx.Response(200,content=PNG,headers={"Content-Length":str(MAX_CANDIDATE_BYTES+1)})):
+        with pytest.raises(BridgeError):
+            await read_candidate_photo(url,transport=httpx.MockTransport(lambda _:response))

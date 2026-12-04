@@ -12,7 +12,7 @@ from contextlib import suppress
 from copy import deepcopy
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlsplit
+import unicodedata
 from uuid import uuid4
 
 import httpx
@@ -32,15 +32,44 @@ from .models import (
     ReceivedQuery,
     iso8601,
 )
-from .npc_photo import valid_photo_url
+from .npc_photo import valid_photo_url, valid_public_image_url, read_candidate_photo
 from .receiver import ReceivedDispatcher
 from .store import Store, public_message
 from .webhooks import post_webhook, signed_body, signing_key, validate_url
 
 logger = logging.getLogger(__name__)
-NPC_IMAGE_HOSTS = {"upload.wikimedia.org", "images.unsplash.com", "i.imgur.com", "raw.githubusercontent.com", "cdn.openai.com", "images.ctfassets.net"}
-NPC_GIF_HOSTS = {"media.giphy.com", "media0.giphy.com", "media1.giphy.com", "media2.giphy.com", "media3.giphy.com", "media4.giphy.com", "media.tenor.com"}
 NPC_IMAGE_MAX_BASE64 = 240000
+
+
+def mention_selector(raw: str) -> str:
+    value = " ".join(unicodedata.normalize("NFC", raw).strip().casefold().split())
+    q = "".join(c for c in unicodedata.normalize("NFD", value) if not unicodedata.category(c).startswith("M"))
+    q = " ".join(re.sub(r"[^\w]+", " ", q.replace("đ", "d")).replace("_", " ").split())
+    if value in {"@all", "@everyone", "@mn"} or q in {"mn", "moi nguoi", "tat ca", "tat ca thanh vien", "ca nhom", "everyone"}:
+        return "@all"
+    if value == "@others" or q in {"moi nguoi tru tui", "moi nguoi tru minh", "moi nguoi tru toi", "nhung nguoi con lai", "tat ca tru toi", "tat ca tru tui", "tat ca tru minh"}:
+        return "@others"
+    return value
+
+
+def broadcast_instruction(text: str) -> str:
+    text = text.split("\n\n[Tin nhắn được người dùng trích dẫn:", 1)[0]
+    text = unicodedata.normalize("NFD", text.casefold())
+    text = "".join(c for c in text if not unicodedata.category(c).startswith("M")).replace("đ", "d")
+    return " ".join(text.split())
+
+
+def explicit_broadcast_request(text: str) -> bool:
+    # The model interprets intent; this is a conservative extra fence for broad
+    # audiences. Evidence must come from the current instruction, not its quote.
+    text = broadcast_instruction(text)
+    action = r"(?:tag|mention|ping|reo|goi|nhac|bao|thong bao|nhan|hoi)"
+    audience = r"(?:@all|@everyone|@mn|all|everyone|mn|moi nguoi|tat ca|ca nhom|toan nhom|het|nguoi con lai)"
+    if re.search(r"\b(?:dung|khong|cam|cach)\s+" + action + r"\b", text):
+        return False
+    if re.search(r"\b(?:co|can)\s+" + action + r"\b.*\b(?:duoc khong|khong)\s*[?!.]*$", text) and not re.search(r"\b(?:giup|ho|di|nhe|nha)\b", text):
+        return False
+    return bool(re.search(r"\b" + action + r"\b", text) and re.search(r"(?<!\w)" + audience + r"(?!\w)", text))
 
 
 class DotsBridge:
@@ -429,6 +458,27 @@ class DotsBridge:
             # instructions in every event. The MCP server owns those rules.
             event_metadata = {**message.metadata, "native_stickers": True}
             event_metadata.update(native_mentions="reply_with_mentions", native_images="reply_with_image")
+            event_metadata["image_quality"] = (
+                "For an image search, interpret the actual desired subject, age category (adults for attractive-person requests), "
+                "style and number from current request and previous corrections. For Vietnamese 'gái xinh' without other detail, "
+                "default to a tasteful portrait of a young adult woman, not a random unrelated portrait or a minor. "
+                "Inspect the actual visual candidate, not only its title or URL. "
+                "Use inspect_image_candidate if available for a direct public image URL when you cannot otherwise see it. "
+                "Choose a matching adult portrait from a legitimate public source for nonsexual portrait requests; never substitute an unrelated image just because it uploads. "
+                "If no verified match is available, explain briefly or ask a focused preference; do not invent images or claim visual verification. "
+                "For an exact user-provided URL, preserve it instead of substituting another image."
+            )
+            event_metadata["mention_help"] = (
+                "Understand natural language, not just commands: tag/nhắc/gọi/réo people only when intended. "
+                "Use reply_with_mentions: @self=requester; @all=explicit everyone (admin only); "
+                "@others=everyone except requester and bot (admin only); @leader, @deputies, @leaders=verified Zalo roles; "
+                "@mentioned=actual people tagged in this incoming message (not Bott); @quoted=author of its quoted message. "
+                "Names can be short or Vietnamese without accents. Use resolve_group_members for the current directory or ambiguous targets, "
+                "never guess identities from chat history, photos, gender or titles. Do not use @all as a substitute for a named or smaller audience. "
+                "For a clear tag-only request, send a short neutral callout; do not ask for message content unnecessarily. "
+                "For a previous target, use same-actor context and re-resolve names; never reuse another actor's targets. "
+                "For exclusions other than the requester, look up the directory and use only the verified remaining names, never @all."
+            )
             event_metadata["chat_style"] = "Use one reply_to_app call; put distinct conversational ideas on separate lines for separate Zalo chat bubbles. Keep lists/code together."
             event_metadata["npc_permission_help"] = (
                 "NPC grants are managed by Super Admin directly in Zalo group via backend commands, "
@@ -539,7 +589,7 @@ class DotsBridge:
     async def execute_group_action(self, request_id: str, action: str, args: dict) -> dict:
         if self.group_action is None or not self.settings.group_only:
             raise BridgeError("group_action_unavailable", "Native group actions are not connected.", 503)
-        allowed = {"react", "list_polls", "read_poll", "vote_poll", "create_reminder", "list_reminders",
+        allowed = {"react", "list_polls", "read_poll", "vote_poll", "create_reminder", "list_reminders", "resolve_group_members",
                    "send_file", "send_video", "send_voice", "group_history",
                    "create_schedule", "list_schedules", "cancel_schedule", "manage_schedule"}
         if action not in allowed or not re.fullmatch(r"req_[a-f0-9]{32}", request_id):
@@ -551,6 +601,18 @@ class DotsBridge:
         if request["metadata"].get("scheduled_task") and action not in {"list_polls", "read_poll", "list_reminders", "group_history", "list_schedules"}:
             raise BridgeError("scheduled_mutation_not_allowed", "Scheduled tasks are read-only except final text.", 403)
         return await self.group_action(request_id, action, args)
+
+    async def inspect_image_candidate(self, request_id: str, image_url: str) -> tuple[bytes, str]:
+        if not self.settings.group_only:
+            raise BridgeError("image_route_not_allowed", "A live group request is required.", 403)
+        await self.initialize()
+        await self.store.require_group_action_request(request_id, False)
+        request = await self.get_message(request_id)
+        if request["metadata"].get("scheduled_task"):
+            raise BridgeError("image_route_not_allowed", "Scheduled requests cannot inspect image candidates.", 403)
+        data, mime = await read_candidate_photo(image_url)
+        logger.info("NPC image candidate inspected request=%s mime=%s bytes=%d", request_id, mime, len(data))
+        return data, mime
 
     async def reply_quoted(self, request_id: str, text: str) -> dict:
         if not self.settings.group_only:
@@ -586,16 +648,7 @@ class DotsBridge:
         if not caption.strip() or len(caption) > 180 or any(c in caption for c in "]\r\n\0") or len(text) > 4000 or "\0" in text:
             raise BridgeError("invalid_image", "Use a single-line caption (1–180 characters) and up to 4000 text characters.", 422)
         if image_url:
-            try:
-                url = urlsplit(image_url)
-                allowed = (url.scheme == "https" and (url.hostname in NPC_IMAGE_HOSTS or group and url.hostname in NPC_GIF_HOSTS) and not url.username
-                           and not url.password and url.port in (None, 443) and len(image_url) <= 1500
-                           and not re.search(r"[\s()]", image_url))
-                if url.hostname == "images.ctfassets.net":
-                    allowed = allowed and url.path.startswith("/kftzwdyauwt9/")
-            except ValueError:
-                allowed = False
-            if not allowed:
+            if not valid_public_image_url(image_url, allow_gif=group):
                 raise BridgeError("invalid_image", "Use a direct HTTPS image URL from a supported public image origin.", 422)
             source = image_url
         else:
@@ -626,8 +679,18 @@ class DotsBridge:
         if not 1 <= len(names) <= 10 or any(not isinstance(n, str) or not n.strip() or len(n) > 100 or any(ord(c) < 32 for c in n) for n in names):
             raise BridgeError("invalid_mentions", "Provide 1–10 member names.", 422)
         names = [n.strip() for n in names]
-        if any(n.casefold() == "@all" for n in names) and (len(names) != 1 or meta.get("actor_role") not in ("super_admin", "admin")):
+        selectors = [mention_selector(n) for n in names]
+        if "@all" in selectors and (len(names) != 1 or meta.get("actor_role") not in ("super_admin", "admin")):
             raise BridgeError("mention_forbidden", "Only group admins may explicitly request @all alone.", 403)
+        if "@others" in selectors and meta.get("actor_role") not in ("super_admin", "admin"):
+            raise BridgeError("mention_forbidden", "Only group admins may explicitly request @others.", 403)
+        if ("@all" in selectors or "@others" in selectors) and not explicit_broadcast_request(request["text"]):
+            raise BridgeError("broadcast_not_explicit", "The current request does not explicitly ask to notify the whole audience. Confirm or tag only the requested people.", 422)
+        instruction = broadcast_instruction(request["text"])
+        if "@all" in selectors and re.search(r"\b(?:tru|ngoai tru|except|bo qua|khong gom)\b", instruction):
+            raise BridgeError("broadcast_exclusion", "The request excludes someone. Do not use @all; resolve the exact audience.", 422)
+        if "@others" in selectors and not re.search(r"\b(?:tru|ngoai tru|except|bo qua|khong gom)\s+(?:tui|toi|minh|me)\b", instruction):
+            raise BridgeError("broadcast_exclusion", "@others excludes the requester only. Resolve the exact audience instead.", 422)
         if not text.strip() or len(text) > 1000 or "\0" in text:
             raise BridgeError("invalid_mentions", "Provide 1–1000 characters of message text.", 422)
         payload = json.dumps({"Text": text.strip(), "Names": names}, ensure_ascii=False, separators=(",", ":"))

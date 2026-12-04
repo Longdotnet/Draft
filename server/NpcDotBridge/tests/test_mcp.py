@@ -51,6 +51,10 @@ class Backend:
         self.calls.append(("mentions", request_id, names, text))
         return {"request_id": request_id, "status": "queued_for_zalo_delivery"}
 
+    async def inspect_image_candidate(self, request_id, image_url):
+        self.calls.append(("inspect",request_id,image_url))
+        return base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1X0AAAAASUVORK5CYII="),"image/png"
+
     async def execute_group_action(self, request_id, action, args):
         self.calls.append(("action", request_id, action, args))
         return {"status": "ok", "receiptId": "1234"}
@@ -124,8 +128,10 @@ async def test_group_action_catalog_and_chain():
         assert {"react_to_message","reply_quoted","list_polls","read_poll","vote_poll",
                 "create_reminder","list_reminders","send_file","send_video","send_voice",
                 "get_group_history","create_scheduled_task","list_scheduled_tasks",
-                "cancel_scheduled_task","create_scheduled_action","manage_scheduled_task"} <= names
+                "cancel_scheduled_task","create_scheduled_action","manage_scheduled_task",
+                "resolve_group_members","inspect_image_candidate"} <= names
         for name, args in [
+            ("resolve_group_members", {"names":["@self","Pin"]}),
             ("react_to_message", {"reaction":"heart"}),
             ("send_file", {"filename":"test.txt","text":"test"}),
             ("create_scheduled_action", {"task":"Open poll","delay_seconds":120,
@@ -136,12 +142,18 @@ async def test_group_action_catalog_and_chain():
             r = (await call("tools/call", {"name":name,"arguments":{"request_id":request_id,**args}})).json()["result"]
             assert not r.get("isError",False), r
         assert backend.calls == [
+            ("action",request_id,"resolve_group_members",{"names":["@self","Pin"]}),
             ("action",request_id,"react",{"reaction":"heart"}),
             ("action",request_id,"send_file",{"filename":"test.txt","text":"test"}),
             ("action",request_id,"create_schedule",{"task":"Open poll","delay_seconds":120,
                 "repeat":"once","native_action":{"type":"create_poll","question":"Sunday?","options":["Yes","No"]}}),
             ("action",request_id,"manage_schedule",{"schedule_id":"a"*64,"operation":"pause"}),
             ("quote",request_id,"Done")]
+        preview_url="https://upload.wikimedia.org/example.png"
+        r=(await call("tools/call",{"name":"inspect_image_candidate","arguments":{"request_id":request_id,"image_url":preview_url}})).json()["result"]
+        assert not r.get("isError",False),r
+        assert any(c["type"]=="image" and c["mimeType"]=="image/png" for c in r["content"])
+        assert backend.calls[-1]==("inspect",request_id,preview_url)
 
 
 @pytest.mark.asyncio

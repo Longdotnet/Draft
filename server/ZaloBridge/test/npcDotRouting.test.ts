@@ -62,6 +62,15 @@ test("dynamic group candidates require an explicit invocation, without a hard-co
   assert.equal(selectNpcDotEvent({ ...group, isSelf: true }, dynamic), null);
 });
 
+test("directly addressed conversational tag requests wake NPC without intercepting ambient chatter",()=>{
+  const strict={...config,dynamicAccess:true,strictGroup:true};
+  const group={...dm,kind:"group" as const,threadId:"new-group",senderId:"member",trackedGroup:false};
+  for(const content of ["Bott tag Long đi","NPC gọi trưởng nhóm giúp mình","Bott giúp tui tag mn"])
+    assert.equal(selectNpcDotEvent({...group,content},strict)?.text,content);
+  for(const content of ["Hôm qua Bott tag Long","tag Long đi","mình nhắc Long rồi"])
+    assert.equal(selectNpcDotEvent({...group,content},strict),null);
+});
+
 test("group pilot routes only explicit ping while full AI group mode is disabled", () => {
   const pilot = { ...config, dynamicAccess: true, groupEnabled: false };
   const group = { ...dm, kind: "group" as const, threadId: "new-group", senderId: "member",

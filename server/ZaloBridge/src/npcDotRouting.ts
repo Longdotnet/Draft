@@ -97,7 +97,8 @@ function naturalInvocation(text: string): boolean {
   // Do not turn ordinary group chatter or third-person mentions into requests.
   return /^(?:npc|bott?)(?:\s+ơi(?=\s|[,:!?]|$)|[,:!?](?=\s|$)|$)/iu.test(normalized) ||
     /^(?:hello|hi|hey|alo|chào|xin chào)\s*[,!]??\s+(?:npc|bott?)(?:\s+ơi)?(?:[,.!?]+|\s|$)/iu.test(normalized) ||
-    /^(?:npc|bott?)\s+(?:hello|hi|hey|alo|chào|xin chào)(?=\s|[,.!?]|$)/iu.test(normalized);
+    /^(?:npc|bott?)\s+(?:hello|hi|hey|alo|chào|xin chào)(?=\s|[,.!?]|$)/iu.test(normalized) ||
+    /^(?:npc|bott?)\s+(?:(?:hãy|giúp mình|giúp tui)\s+)?(?:tag|mention|réo|gọi|nhắc)\s+\S/iu.test(normalized);
 }
 
 // Only Zalo's photo CDN, not arbitrary web links, can enter the image reader.

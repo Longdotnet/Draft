@@ -17,7 +17,7 @@ public sealed class NpcGroupAction(
     ILogger<NpcGroupAction> logger,NpcDotSchedule? schedules=null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-    private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules"];
+    private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules","resolve_group_members"];
     private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule","manage_schedule"];
     private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule","manage_schedule"];
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -37,7 +37,7 @@ public sealed class NpcGroupAction(
         var deadline = Math.Clamp(config.GetValue("NpcDot:GroupDeadlineSeconds", 180), 30, 1800);
         if (job is null || job.Scope != "group" || job.Status != "waiting" ||
             Math.Min(job.ExpiresAt, job.CreatedAt + deadline) <= Now) return new("inactive");
-        if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal)&&Mutations.Contains(action))return new("forbidden");
+        if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal)&&(Mutations.Contains(action)||action=="resolve_group_members"))return new("forbidden");
         var incoming = new NpcDotEvent(job.Scope, job.AccountId, job.ThreadId, job.SenderId, job.MessageId, "");
         async Task<NpcDotAccess.RouteAccess?> AuthorizedAsync()
         {

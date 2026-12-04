@@ -18,7 +18,7 @@ import { zaloProviderTrafficGovernor } from "./zaloProviderTraffic.js";
 import { consumesNpcCandidate, isNpcPrivateTarget, npcDotSettings, selectNpcDotEvent, type NpcDotEvent } from "./npcDotRouting.js";
 import { loadNpcDotImage, npcDotImageFallback } from "./npcDotImage.js";
 import { createNpcPollWithApi, npcPollMemberIds, type NpcPollInput } from "./npcPoll.js";
-import { buildNpcMentions, type NpcRichReply } from "./npcRichReply.js";
+import { buildNpcMentions, resolveNpcMentionTargets, npcMentionFailure, validMentionLabel, findNpcMentionCandidates, npcMentionSelector, type NpcRichReply } from "./npcRichReply.js";
 import { executeNpcActionWithApi, NpcOriginalCache, type NpcAction, type NpcActionApi, type NpcActionResult } from "./npcGroupActions.js";
 import { NpcObservedHistory } from "./npcObservedHistory.js";
 import type {
@@ -909,6 +909,39 @@ export async function createNpcGroupPoll(accountId: string, groupId: string, act
   }, "npc.poll.create");
 }
 
+// Shared live membership evidence for read-only preflight and actual native send.
+async function npcMentionDirectory(api:MinimalZaloApi,groupId:string,group:Record<string,unknown>,
+  accountId:string,actorId:string,originalMessageId:string,full:boolean){
+  const ids=npcPollMemberIds(group),ownId=normalizeMemberId(api.getOwnId());
+  const expected=Number(group.totalMember??0),creator=normalizeMemberId(group.creatorId);
+  const admins=Array.isArray(group.adminIds)?group.adminIds.map(normalizeMemberId):[];
+  let seeds=membersFromCurrentList(group.currentMems);
+  if((full||!ids.has(actorId))&&(expected>ids.size+(ids.has(ownId)?0:1)||Number(group.hasMoreMember??0)>0)){
+    try{
+      const linked=await getMembersFromGroupLink(api,groupId);
+      for(const m of linked.members)ids.add(m.zaloUserId);
+      seeds=[...new Map([...seeds,...linked.members].map(m=>[m.zaloUserId,m])).values()];
+    }catch{/* incomplete directory stays incomplete */}
+  }
+  const context=npcOriginalMessages.mentionContext(accountId,groupId,actorId,originalMessageId);
+  const labels=npcOriginalMessages.displayNames(accountId,groupId,actorId,originalMessageId);
+  const rolesVerified=!!creator&&Array.isArray(group.adminIds)&&[creator,...admins].every(x=>
+    /^[1-9]\d{0,159}$/.test(x)&&(x===ownId||ids.has(x)));
+  const targets=full?[...ids].filter(id=>id!==ownId):[actorId];
+  const members=ids.has(actorId)&&targets.length<=1000?await resolveMembers(api,targets,
+    seeds.filter(m=>validMentionLabel(m.displayName))):[];
+  const complete=full&&expected>0&&ids.size+(ids.has(ownId)?0:1)>=expected&&
+    members.length===targets.length&&members.every(m=>validMentionLabel(m.displayName));
+  // A trusted original-message label can recover a single native target, but
+  // must not turn a partially hydrated directory into a complete named lookup.
+  for(const m of members){
+    const label=labels.get(m.zaloUserId);
+    if(!validMentionLabel(m.displayName)&&label&&validMentionLabel(label))m.displayName=label;
+  }
+  return {members,complete,ownId,ids,expected,context:{...context,rolesVerified,leaderId:creator,
+    deputyIds:admins.filter(x=>x!==creator)}};
+}
+
 export async function sendNpcRichGroupMessage(request: NpcRichReply): Promise<BridgeSendResult> {
   const {accountId,groupId,actorId,deadlineUnixSeconds,imageSource,mentionNames,allowAll}=request;
   const listener=activeListeners.get(accountId);
@@ -919,15 +952,11 @@ export async function sendNpcRichGroupMessage(request: NpcRichReply): Promise<Br
   const group=(await api.getGroupInfo([groupId])).gridInfoMap?.[groupId];
   if (!group) throw new Error("NPC group information unavailable");
   const ids=npcPollMemberIds(group);
-  const ownId=normalizeMemberId(api.getOwnId());
-  const expected=Number(group.totalMember??0);
-  let members=membersFromCurrentList(group.currentMems);
-  const needsDirectory=!!mentionNames && mentionNames.some(n=>n.trim().toLowerCase()!=="@all" && n.trim().toLowerCase()!=="@self");
-  if ((!ids.has(actorId) || needsDirectory) && (expected>ids.size+(ids.has(ownId)?0:1) || Number(group.hasMoreMember??0)>0)) {
+  const expected=Number(group.totalMember??0),ownId=normalizeMemberId(api.getOwnId());
+  if (!ids.has(actorId) && (expected>ids.size+(ids.has(ownId)?0:1) || Number(group.hasMoreMember??0)>0)) {
     try {
       const linked=await getMembersFromGroupLink(api,groupId);
       for(const member of linked.members) ids.add(member.zaloUserId);
-      members=[...new Map([...members,...linked.members].map(m=>[m.zaloUserId,m])).values()];
     } catch { /* Incomplete directory must fail closed below. */ }
   }
   if (!ids.has(actorId)) throw new Error("NPC group actor membership unverified");
@@ -935,14 +964,15 @@ export async function sendNpcRichGroupMessage(request: NpcRichReply): Promise<Br
   let mentions: BridgeMention[] | undefined;
   let attachment: Awaited<ReturnType<typeof loadNpcDotImage>> | undefined;
   if (mentionNames) {
-    // No full directory needed for @all; self resolution uses the original actor.
-    const targets=needsDirectory ? [...ids].filter(id=>id!==ownId) : [actorId];
-    if (!mentionNames.every(n=>n.trim().toLowerCase()==="@all")) members=await resolveMembers(api,targets,
-      members.filter(m=>m.displayName.trim() && !/^Zalo \d+$/u.test(m.displayName)));
-    const complete=expected>0 && ids.size+(ids.has(ownId)?0:1)>=expected && members.every(m=>!/^Zalo \d+$/u.test(m.displayName));
-    const plan=buildNpcMentions(mentionNames,message,members,actorId,ownId,complete,allowAll);
+    const all=mentionNames.length===1&&npcMentionSelector(mentionNames[0]!)==="@all";
+    const directory=all?{members:[],complete:false,context:{},ownId,ids}:
+      await npcMentionDirectory(api,groupId,group,accountId,actorId,request.originalMessageId??"",
+        mentionNames.some(n=>npcMentionSelector(n)!=="@self"));
+    if(!directory.ids.has(actorId))throw new Error("NPC group actor membership unverified");
+    const resolution=resolveNpcMentionTargets(mentionNames,directory.members,actorId,ownId,directory.complete,allowAll,directory.context);
+    const plan=resolution.ok?buildNpcMentions(mentionNames,message,directory.members,actorId,ownId,directory.complete,allowAll,directory.context):null;
     if (plan) {message=plan.message;mentions=plan.mentions;}
-    else message="Không thể tag: tên thành viên chưa xác định, trùng tên hoặc không có quyền. Hãy cung cấp đúng tên hiển thị.";
+    else message=resolution.ok?"Tin nhắn tag vượt quá giới hạn độ dài của Zalo.":npcMentionFailure(resolution);
   }
   if (imageSource) {
     try {attachment=await loadNpcDotImage(imageSource,fetch,true);}
@@ -968,6 +998,39 @@ export async function executeNpcGroupAction(request:NpcAction):Promise<NpcAction
     catch{return {status:"rejected",reason:"membership_directory_unavailable"};}
   }
   if(!ids.has(actorId))return {status:"rejected",reason:"actor_membership_unverified"};
+  if(request.action==="resolve_group_members"){
+    const {names,query}=request.args;
+    if(Object.keys(request.args).some(k=>k!=="names"&&k!=="query")||
+       (names!==undefined&&(!Array.isArray(names)||names.length<1||names.length>10||
+        names.some(n=>typeof n!=="string"||!n.trim()||n.length>100||/[\x00-\x1f\x7f]/u.test(n))))||
+       (query!==undefined&&(typeof query!=="string"||!query.trim()||query.length>100||/[\x00-\x1f\x7f]/u.test(query)))||
+       (names!==undefined&&query!==undefined))return {status:"rejected",reason:"invalid_targets"};
+    if(!npcOriginalMessages.get(accountId,groupId,actorId,request.messageId))return {status:"rejected",reason:"original_message_unavailable"};
+    const d=await npcMentionDirectory(api,groupId,group,accountId,actorId,request.messageId,true);
+    if(!d.ids.has(actorId)||activeListeners.get(accountId)!==listener||Date.now()>=deadlineUnixSeconds*1000)
+      return {status:"rejected",reason:"request_no_longer_available"};
+    const view=(m:BridgeMember)=>({name:m.displayName,
+      is_requester:m.zaloUserId===actorId,
+      role:!d.context.rolesVerified?"unknown":m.zaloUserId===d.context.leaderId?"leader":
+        d.context.deputyIds.includes(m.zaloUserId)?"deputy":"member"});
+    const contextView={
+      mentioned_members:d.members.filter(m=>d.context.mentionedIds?.includes(m.zaloUserId)&&validMentionLabel(m.displayName)).map(view),
+      quoted_member:d.members.filter(m=>d.context.quotedId===m.zaloUserId&&validMentionLabel(m.displayName)).map(view)[0]??null
+    };
+    if(Array.isArray(names)){
+      const result=resolveNpcMentionTargets(names as string[],d.members,actorId,d.ownId,d.complete,request.allowAdmin,d.context);
+      console.info("[NPC] mention preflight",JSON.stringify({status:result.ok?"ok":"rejected",complete:d.complete,
+        count:result.ok?result.members.length:0,...(!result.ok?{reason:result.reason}:{})}));
+      if(!result.ok)return {status:"rejected",reason:result.reason,data:{query:result.query,candidates:result.candidates??[],
+        complete:d.complete,message:npcMentionFailure(result),...contextView}};
+      return {status:"ok",data:{complete:d.complete,broadcast:result.all,members:result.members.map(view),...contextView}};
+    }
+    const named=d.members.filter(m=>validMentionLabel(m.displayName));
+    const found=typeof query==="string"?findNpcMentionCandidates(query,named):named;
+    console.info("[NPC] member directory",JSON.stringify({complete:d.complete,count:found.length,rolesVerified:d.context.rolesVerified}));
+    return {status:"ok",data:{complete:d.complete&&found.length<=100,roles_verified:d.context.rolesVerified,
+      total_members:d.expected>0?d.expected:null,bot_excluded:true,members:found.slice(0,100).map(view),...contextView}};
+  }
   // Internal owner-only permission reads. Use the already-connected SDK, not a
   // second login; never expose this directory through a model-callable action.
   if(request.action==="permission_directory"){

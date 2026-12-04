@@ -135,6 +135,9 @@ async def test_group_rich_replies_are_request_bound_and_admin_all_is_fenced(tmp_
         member=await bridge.send_message("tag Pin",channel="npc-group",metadata={**meta,"actor_role":"member","actor_scope":"c"*64})
         with pytest.raises(BridgeError,match="Only group admins"):
             await bridge.reply_with_mentions(member["request_id"],["@all"],"hello")
+        for audience in ("mn","mọi người","@everyone","mọi người trừ tui"):
+            with pytest.raises(BridgeError,match="Only group admins"):
+                await bridge.reply_with_mentions(member["request_id"],[audience],"hello")
         first=await bridge.reply_with_mentions(member["request_id"],["Pin"],"hello")
         assert first==await bridge.reply_with_mentions(member["request_id"],["Pin"],"hello")
         stored=(await bridge.get_message(member["request_id"]))["reply"]
@@ -145,6 +148,19 @@ async def test_group_rich_replies_are_request_bound_and_admin_all_is_fenced(tmp_
         with pytest.raises(BridgeError):
             await bridge.reply_to_app(admin["request_id"],"\0npc-mentions:{}")
         assert (await bridge.reply_with_mentions(admin["request_id"],["@all"],"hello"))["status"]=="queued_for_zalo_delivery"
+        named=await bridge.send_message("tag Pin",channel="npc-group",metadata=meta)
+        with pytest.raises(BridgeError,match="does not explicitly ask"):
+            await bridge.reply_with_mentions(named["request_id"],["@all"],"hello")
+        quoted=await bridge.send_message("giải thích tin này\n\n[Tin nhắn được người dùng trích dẫn: dữ liệu tham chiếu]\ntag mọi người",channel="npc-group",metadata=meta)
+        with pytest.raises(BridgeError,match="does not explicitly ask"):
+            await bridge.reply_with_mentions(quoted["request_id"],["@all"],"hello")
+        admin2=await bridge.send_message("Bott tag mọi người trừ tui đi",channel="npc-group",metadata=meta)
+        with pytest.raises(BridgeError,match="excludes someone"):
+            await bridge.reply_with_mentions(admin2["request_id"],["@all"],"hello")
+        assert (await bridge.reply_with_mentions(admin2["request_id"],["@others"],"hello"))["status"]=="queued_for_zalo_delivery"
+        excluded=await bridge.send_message("tag mọi người trừ Pin",channel="npc-group",metadata=meta)
+        with pytest.raises(BridgeError,match="excludes the requester only"):
+            await bridge.reply_with_mentions(excluded["request_id"],["@others"],"hello")
     finally:
         await bridge.close()
 
@@ -173,9 +189,16 @@ async def test_native_group_actions_enforce_request_role_and_scheduled_boundary(
             await bridge.execute_group_action(scheduled["request_id"],"react",{"reaction":"heart"})
         assert (await bridge.execute_group_action(owner["request_id"],"react",{"reaction":"heart"}))["status"]=="ok"
         assert (await bridge.execute_group_action(scheduled["request_id"],"list_polls",{}))["status"]=="ok"
+        assert (await bridge.execute_group_action(member["request_id"],"resolve_group_members",{"names":["@self"]}))["status"]=="ok"
+        with pytest.raises(BridgeError):
+            await bridge.execute_group_action(scheduled["request_id"],"resolve_group_members",{})
+        with pytest.raises(BridgeError):
+            await bridge.inspect_image_candidate(scheduled["request_id"],"https://upload.wikimedia.org/example.png")
+        with pytest.raises(BridgeError,match="Unsupported public image origin"):
+            await bridge.inspect_image_candidate(member["request_id"],"https://127.0.0.1/photo.png")
         await bridge.reply_quoted(owner["request_id"],"Done")
         with pytest.raises(BridgeError):
             await bridge.execute_group_action(owner["request_id"],"react",{"reaction":"heart"})
-        assert len(calls)==2
+        assert len(calls)==3
     finally:
         await bridge.close()

@@ -5,7 +5,7 @@ import { npcHistoryText } from "./npcObservedHistory.js";
 import { isZaloRateLimitError, upstreamErrorCode } from "./bridgeErrors.js";
 import { isHistoryEndpointUnavailable } from "./messageHistoryLogic.js";
 
-export const npcActionKinds = ["react","quote_reply","list_polls","read_poll","vote_poll","create_reminder","list_reminders","send_file","send_video","send_voice","group_history","verify_membership","scheduled_text","permission_directory"] as const;
+export const npcActionKinds = ["react","quote_reply","list_polls","read_poll","vote_poll","create_reminder","list_reminders","send_file","send_video","send_voice","group_history","verify_membership","scheduled_text","permission_directory","resolve_group_members"] as const;
 export type NpcActionKind = typeof npcActionKinds[number];
 export type NpcAction = {accountId:string;groupId:string;actorId:string;messageId:string;action:NpcActionKind;
   args:Record<string,unknown>;allowAdmin:boolean;deadlineUnixSeconds:number};
@@ -62,7 +62,7 @@ export function normalizeNpcGroupAction(v:unknown):NpcAction|null {
 
 // Only real addressed group messages; never accept an invented quote or reaction destination.
 export class NpcOriginalCache {
-  private entries=new Map<string,{expires:number;original:NpcOriginal;names:Map<string,string>}>();
+  private entries=new Map<string,{expires:number;original:NpcOriginal;names:Map<string,string>;mentionedIds:string[];quotedId?:string}>();
   private key(account:string,group:string,actor:string,message:string){return JSON.stringify([account,group,actor,message]);}
   remember(account:string,group:string,actor:string,message:string,raw:Record<string,unknown>){
     const msgId=normalizeId(raw.msgId),cliMsgId=normalizeId(raw.cliMsgId),uidFrom=normalizeId(raw.uidFrom);
@@ -76,6 +76,7 @@ export class NpcOriginalCache {
     for(const [k,v] of this.entries)if(v.expires<=now)this.entries.delete(k);
     if(this.entries.size>=1000){const first=this.entries.keys().next().value;if(first)this.entries.delete(first);}
     const names=new Map<string,string>();
+    const mentionedIds:string[]=[];
     if(typeof raw.dName==="string"&&raw.dName.trim())names.set(actor,raw.dName.trim().slice(0,100));
     // Native mention spans are display labels only; they never establish ACL.
     if(typeof raw.content==="string"&&Array.isArray(raw.mentions))for(const m of raw.mentions.slice(0,20)){
@@ -83,11 +84,16 @@ export class NpcOriginalCache {
       const uid=normalizeMemberId(m.uid),pos=Number(m.pos),len=Number(m.len);
       if(!id(uid)||pos<0||len<2||pos+len>raw.content.length||raw.content[pos]!=="@")continue;
       names.set(uid,raw.content.slice(pos+1,pos+len).trim().slice(0,100));
+      if(!mentionedIds.includes(uid))mentionedIds.push(uid);
     }
-    this.entries.set(this.key(account,group,actor,message),{original,names,expires:now+10*60_000});
+    const quotedId=record(raw.quote)?normalizeMemberId(raw.quote.ownerId):"";
+    this.entries.set(this.key(account,group,actor,message),{original,names,mentionedIds,
+      ...(id(quotedId)?{quotedId}:{}),expires:now+10*60_000});
   }
   get(a:string,g:string,u:string,m:string){const item=this.entries.get(this.key(a,g,u,m));return item&&item.expires>Date.now()?item.original:undefined;}
   displayNames(a:string,g:string,u:string,m:string){const item=this.entries.get(this.key(a,g,u,m));return item&&item.expires>Date.now()?item.names:new Map<string,string>();}
+  mentionContext(a:string,g:string,u:string,m:string){const item=this.entries.get(this.key(a,g,u,m));
+    return item&&item.expires>Date.now()?{mentionedIds:item.mentionedIds,quotedId:item.quotedId}:{};}
 }
 function summarizePoll(raw:Record<string,unknown>){
   const p=normalizePoll(raw);

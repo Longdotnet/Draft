@@ -241,7 +241,9 @@ public sealed class ZaloBridgeClient
         using var response = await httpClient.PostAsJsonAsync("v1/npc-group-rich-messages", new
         {
             accountId, groupId, actorId, message, idempotencyKey, imageSource, mentionNames,
-            allowAll, deadlineUnixSeconds
+            allowAll, deadlineUnixSeconds,
+            originalMessageId = mentionNames is not null && parentMessageId.Length is > 0 and <= 160 &&
+                parentMessageId[0] != '0' && parentMessageId.All(char.IsAsciiDigit) ? parentMessageId : null
         }, ct);
         var result = await ReadAsync<BridgeSendMessageResponse>(response);
         if (result.Sent && !result.Mock && !string.IsNullOrWhiteSpace(result.MessageId))
