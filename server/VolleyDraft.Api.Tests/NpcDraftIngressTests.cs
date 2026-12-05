@@ -74,6 +74,15 @@ public sealed class NpcDraftIngressTests
     [InlineData("tự draft",true)]
     [InlineData("danh sách team",true)]
     [InlineData("ảnh đội hình",true)]
+    [InlineData("các trận sắp tới",true)]
+    [InlineData("địa điểm sân",true)]
+    [InlineData("T4 còn ai thiếu thông tin hồ sơ?",true)]
+    [InlineData("lịch sử thao tác",true)]
+    [InlineData("xem danh sách chờ",true)]
+    [InlineData("đồng bộ tới đâu rồi?",true)]
+    [InlineData("vào danh sách chờ",false)]
+    [InlineData("hoàn tác",false)]
+    [InlineData("11",false)]
     [InlineData("draft đi T7 05/12",false)]
     [InlineData("9 T7",false)]
     [InlineData("10",false)]
@@ -185,6 +194,33 @@ public sealed class NpcDraftIngressTests
         Assert.Equal(ZaloAutoSessionConversationState.Expired, (await store.GetByIdAsync(expired.Id))!.State);
         Assert.Equal(ZaloAutoSessionConversationState.PreviewSent, (await store.GetByIdAsync(active.Id))!.State);
         Assert.Single(await db.NpcDotJobs.AsNoTracking().ToListAsync());
+
+        config["NpcDot:DraftDomainWritesEnabled"]="true";
+        var read = Original("@Bott các trận sắp tới", "read");
+        Assert.True(await ingress.RouteAsync(Turn(read), default));
+        Assert.True(await ingress.RouteAsync(Turn(read), default));
+        Assert.Equal(2,await db.NpcDotJobs.AsNoTracking().CountAsync());
+        Assert.Equal(2,handler.Replies.Count);
+        Assert.Equal("npc_routed",(await db.ZaloGroupMessages.AsNoTracking().SingleAsync(m=>m.MessageId=="read")).ReplyOutcome);
+
+        // An existing Dot preview is the owner even if the reply looks like
+        // a settlement command; a non-confirmation must never become a commit.
+        var source=await db.NpcDotJobs.AsNoTracking().SingleAsync(j=>j.MessageId=="chat");
+        var proposalId=new string('a',64);
+        var emptyPlan="{}";
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "NpcDraftProposals" ("Id","JobId","Kind","SessionId","PlanJson","ExpiresAt","Status","PromptMessageId")
+            VALUES ({proposalId},{source.Id},'share_slot','test-session',{emptyPlan},{DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300},'pending','dot-preview')
+            """);
+        var anchored=Original("@Bott thu tiền 22k/người","dot-anchor") with
+            { Quote=new ZaloBridgeMessageQuote("dot-preview","bot","Bott","preview","text",null,null) };
+        Assert.True(await ingress.RouteAsync(Turn(anchored),default));
+        Assert.Equal(3,await db.NpcDotJobs.AsNoTracking().CountAsync());
+        Assert.Equal(2,handler.Replies.Count);
+        Assert.Equal("npc_routed",(await db.ZaloGroupMessages.AsNoTracking().SingleAsync(m=>m.MessageId=="dot-anchor")).ReplyOutcome);
+        Assert.Empty(await db.Database.SqlQuery<string>($"""
+            SELECT "Id" AS "Value" FROM "NpcDraftProposals" WHERE "Id"={proposalId} AND "ConfirmJobId" IS NOT NULL
+            """).ToListAsync());
     }
 
     private sealed class Factory(HttpClient client) : IHttpClientFactory { public HttpClient CreateClient(string name) => client; }

@@ -74,7 +74,7 @@ public sealed class NpcDraftIngress(
         ZaloProactiveTarget target, CancellationToken ct)
     {
         var direct = DirectOwner(original, turn);
-        if (direct == "settlement") return direct;
+        if (direct == "settlement" && ZaloSettlementCommandParser.TryParseVerification(original) is not null) return direct;
         if (turn.AdminCommand || Regex.IsMatch(original.Content.Trim(), @"^/(?:dot|npc)(?:\s|$)", RegexOptions.IgnoreCase)) return "dot";
         // A reply to a specific provider preview must not be redirected to a
         // different active poll, even if the quoted preview has since expired.
@@ -114,7 +114,10 @@ public sealed class NpcDraftIngress(
             decision.Reason=="exact_numeric_command")return false;
         return decision.Intent is ZaloBotIntent.AutoDraft or ZaloBotIntent.TeamLineup or
             ZaloBotIntent.TeamImage or ZaloBotIntent.Roster or ZaloBotIntent.MissingSlots or
-            ZaloBotIntent.SelfMembership or ZaloBotIntent.SessionSchedule ||
+            ZaloBotIntent.SelfMembership or ZaloBotIntent.SessionSchedule or
+            ZaloBotIntent.LocationParking or ZaloBotIntent.UpcomingSessions or
+            ZaloBotIntent.IncompleteProfiles or ZaloBotIntent.ActionHistory or ZaloBotIntent.WaitlistStatus or
+            ZaloBotIntent.GetActivitySyncStatus ||
             decision.Intent==ZaloBotIntent.TeamPreference &&
             !ZaloTeamPreferenceExitSemanticInterpreter.LooksPotentialExitLanguage(question);
     }
