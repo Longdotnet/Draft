@@ -636,7 +636,7 @@ class DotsBridge:
         if self.group_action is None or not self.settings.group_only:
             raise BridgeError("group_action_unavailable", "Native group actions are not connected.", 503)
         allowed = {"react", "list_polls", "read_poll", "vote_poll", "create_reminder", "list_reminders", "resolve_group_members",
-                   "list_group_sessions", "resolve_mention_targets", "send_conditional_mentions",
+                   "list_group_sessions", "get_session_roster", "preview_team_relationship", "prepare_team_relationship", "get_draft_proposal", "commit_team_relationship", "get_draft_readiness", "get_draft_result", "prepare_auto_draft", "commit_auto_draft", "publish_draft_card", "resolve_mention_targets", "send_conditional_mentions",
                    "send_file", "send_video", "send_voice", "group_history",
                    "group_history_search", "group_history_coverage", "group_history_thread",
                    "create_schedule", "list_schedules", "cancel_schedule", "manage_schedule"}

@@ -248,6 +248,8 @@ public sealed class NpcDotRelay(
                                 "Lượt trước chưa có ngữ cảnh xác nhận. Bạn gửi lại yêu cầu cụ thể hoặc reply tin của Bott nhé.");
                     }
                     if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal))metadata["scheduled_task"]=true;
+                    else if(configuration.GetValue("NpcDot:DraftDomainWritesEnabled",false))
+                        await NpcDraftDomainWorkflow.AddBoundMetadataAsync(db,job,metadata,ct);
                 }
                 if (job.Status=="queued")
                 {
@@ -863,6 +865,17 @@ public sealed class NpcDotSchema
                     "ScopeKey" TEXT PRIMARY KEY NOT NULL, "RouteFingerprint" TEXT NOT NULL,
                     "RequestId" TEXT NOT NULL, "CreatedAt" BIGINT NOT NULL, "ExpiresAt" BIGINT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS "NpcDraftProposals" (
+                    "Id" TEXT PRIMARY KEY NOT NULL,
+                    "JobId" TEXT NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
+                    "Kind" TEXT NOT NULL, "SessionId" TEXT NOT NULL, "PlanJson" TEXT NOT NULL,
+                    "ExpiresAt" BIGINT NOT NULL, "Status" TEXT NOT NULL,
+                    "PromptMessageId" TEXT NULL, "ConfirmJobId" TEXT NULL, "ResultJson" TEXT NULL
+                );
+                CREATE INDEX IF NOT EXISTS "IX_NpcDraftProposals_PromptMessageId"
+                    ON "NpcDraftProposals" ("PromptMessageId");
+                CREATE INDEX IF NOT EXISTS "IX_NpcDraftProposals_ConfirmJobId"
+                    ON "NpcDraftProposals" ("ConfirmJobId");
                 CREATE TABLE IF NOT EXISTS "NpcDotActorSequence" (
                     "ScopeKey" TEXT PRIMARY KEY NOT NULL, "Ordinal" BIGINT NOT NULL
                 );

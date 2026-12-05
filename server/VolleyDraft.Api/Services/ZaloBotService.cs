@@ -5629,7 +5629,7 @@ public sealed partial class ZaloBotService(
         string.IsNullOrWhiteSpace(value) ||
         (Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https");
 
-    private static string NormalizeId(string? value)
+    internal static string NormalizeId(string? value)
     {
         var normalized = value?.Trim() ?? string.Empty;
         return normalized.EndsWith("_0", StringComparison.Ordinal) ? normalized[..^2] : normalized;
@@ -5769,7 +5769,7 @@ public sealed partial class ZaloBotService(
         session.ReminderFailureCount,
         session.LastReminderError);
 
-    private static HashSet<string> ParseOperatorIds(string? json)
+    internal static HashSet<string> ParseOperatorIds(string? json)
     {
         try
         {

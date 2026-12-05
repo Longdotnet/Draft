@@ -1559,6 +1559,13 @@ public sealed class SessionDraftService(VolleyDraftDbContext db)
             : await BuildTeamPreferencePreviewAsync(adminUserId, sessionId, playerIds, operation);
     }
 
+    internal Task<ServiceResult<TeamPreferencePreview>> PreviewTeamRelationshipByIdsAsync(
+        string adminUserId, string sessionId, IReadOnlyList<string> playerIds,
+        ZaloTeamRelationshipKind relation, ZaloTeamRelationshipOperation operation) =>
+        relation == ZaloTeamRelationshipKind.Apart
+            ? BuildTeamSeparationPreviewAsync(adminUserId, sessionId, playerIds, operation)
+            : BuildTeamPreferencePreviewAsync(adminUserId, sessionId, playerIds, operation);
+
     public async Task<ServiceResult<TeamPreferenceGroupResponse>> CreateTeamPreferenceGroupFromBotAsync(
         string adminUserId,
         string sessionId,
@@ -1686,7 +1693,9 @@ public sealed class SessionDraftService(VolleyDraftDbContext db)
             var applyPreview = refreshed.Value;
             if (preview.Operation == ZaloTeamRelationshipOperation.Change && preview.SessionPlayerIds.Count == 2)
             {
-                await using var transaction = await db.Database.BeginTransactionAsync();
+                await using var transaction = db.Database.CurrentTransaction is null
+                    ? await db.Database.BeginTransactionAsync()
+                    : null;
                 var pair = OrderPlayerPair(preview.SessionPlayerIds[0], preview.SessionPlayerIds[1]);
                 await db.TeamSeparationConstraints
                     .Where(item => item.SessionId == preview.SessionId &&
@@ -1706,7 +1715,7 @@ public sealed class SessionDraftService(VolleyDraftDbContext db)
                 if (!applied.IsSuccess || applied.Value is null)
                     return ServiceResult<TeamRelationshipApplyResult>.Failure(applied.StatusCode, applied.Error!);
                 var afterCount = await db.TeamPreferenceGroups.CountAsync(group => group.SessionId == preview.SessionId);
-                await transaction.CommitAsync();
+                if (transaction is not null) await transaction.CommitAsync();
                 return ServiceResult<TeamRelationshipApplyResult>.Success(new(
                     ZaloTeamRelationshipKind.Together,
                     preview.Operation,
@@ -1888,7 +1897,8 @@ public sealed class SessionDraftService(VolleyDraftDbContext db)
     public async Task<ServiceResult<DraftStateResponse>> AutoRunDraftAsync(
         string adminUserId,
         string sessionId,
-        bool restart = false)
+        bool restart = false,
+        string? expectedReadinessFingerprint = null)
     {
         var leaseToken = Guid.NewGuid().ToString("n");
         var now = DateTimeOffset.UtcNow;
@@ -1916,6 +1926,13 @@ public sealed class SessionDraftService(VolleyDraftDbContext db)
             var session = await db.MatchSessions.AsNoTracking().SingleAsync(item => item.Id == sessionId);
             if (session.Status == SessionStatus.Cancelled)
                 return BadRequest<DraftStateResponse>("Session đã bị huỷ.");
+            if (expectedReadinessFingerprint is not null)
+            {
+                var readiness = await new ZaloDraftReadinessService(db).BuildAsync(sessionId);
+                if (restart || readiness?.State != ZaloDraftReadinessState.Ready ||
+                    !readiness.CanEscalate || readiness.Fingerprint != expectedReadinessFingerprint)
+                    return Conflict<DraftStateResponse>("Danh sách hoặc trạng thái trận đã đổi sau xác nhận. Chưa chạy draft.");
+            }
             var incompleteNames = await db.SessionPlayers.AsNoTracking()
                 .Where(player => player.SessionId == sessionId && player.IsPresent &&
                                  (player.Gender == PlayerGender.Unknown ||

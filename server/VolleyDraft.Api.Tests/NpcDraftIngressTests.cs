@@ -44,6 +44,9 @@ public sealed class NpcDraftIngressTests
     [InlineData("@Bott 12", "legacy")]
     [InlineData("@Bott QR thanh toán", "legacy")]
     [InlineData("@Bott tự draft", "legacy")]
+    [InlineData("@Bott draft đi", "legacy")]
+    [InlineData("@Bott draft đi T7 05/12", "legacy")]
+    [InlineData("@Bott xác nhận draft", "legacy")]
     [InlineData("@Bott draft lại", "legacy")]
     [InlineData("@Bott danh sách team", "legacy")]
     [InlineData("@Bott đồng bộ vote", "legacy")]
@@ -66,6 +69,18 @@ public sealed class NpcDraftIngressTests
         var turn = Turn(original);
         Assert.Equal(expected, NpcDraftIngress.DirectOwner(NpcDraftIngress.Address(original, turn), turn));
     }
+
+    [Theory]
+    [InlineData("tự draft",true)]
+    [InlineData("danh sách team",true)]
+    [InlineData("ảnh đội hình",true)]
+    [InlineData("draft đi T7 05/12",false)]
+    [InlineData("9 T7",false)]
+    [InlineData("10",false)]
+    [InlineData("draft lại",false)]
+    [InlineData("tui không muốn chung team với To An nữa",false)]
+    public void Dot_owns_only_migrated_natural_intents(string question,bool expected)
+        =>Assert.Equal(expected,NpcDraftIngress.SupportsDotDomainIntent(question));
 
     [Theory]
     [InlineData("tạo đi", true)]

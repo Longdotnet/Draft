@@ -14,12 +14,15 @@ public sealed record NpcGroupActionResult(string Status, string? ReceiptId = nul
 // durable receipt per request; distinct types can be composed without replaying a mutation.
 public sealed class NpcGroupAction(
     VolleyDraftDbContext db, IConfiguration config, NpcDotSchema schema, ZaloBridgeClient zalo,
-    ILogger<NpcGroupAction> logger,NpcDotSchedule? schedules=null)
+    ILogger<NpcGroupAction> logger,NpcDotSchedule? schedules=null,ZaloIntegrationService? integration=null,
+    ZaloBotActionHistoryService? history=null,ZaloTeamCardService? cards=null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly HashSet<string> HistoryQueries = ["group_history_search","group_history_coverage","group_history_thread"];
-    private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules","resolve_group_members","list_group_sessions","resolve_mention_targets",..HistoryQueries];
-    private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule","manage_schedule","send_conditional_mentions"];
+    private static readonly HashSet<string> DomainReads = ["get_session_roster","preview_team_relationship","get_draft_proposal","get_draft_readiness","get_draft_result"];
+    private static readonly HashSet<string> DomainWrites = ["prepare_team_relationship","commit_team_relationship","prepare_auto_draft","commit_auto_draft","publish_draft_card"];
+    private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules","resolve_group_members","list_group_sessions","resolve_mention_targets",..HistoryQueries,..DomainReads];
+    private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule","manage_schedule","send_conditional_mentions",..DomainWrites];
     private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule","manage_schedule",..HistoryQueries];
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     public sealed record Receipt(string PayloadHash, string Status, string? ResultJson);
@@ -39,7 +42,7 @@ public sealed class NpcGroupAction(
         var deadline = Math.Clamp(config.GetValue("NpcDot:GroupDeadlineSeconds", 180), 30, 1800);
         if (job is null || job.Scope != "group" || job.Status != "waiting" ||
             Math.Min(job.ExpiresAt, job.CreatedAt + deadline) <= Now) return new("inactive");
-        if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal)&&(Mutations.Contains(action)||action is "resolve_group_members" or "resolve_mention_targets" or "list_group_sessions"))return new("forbidden");
+        if(job.MessageId.StartsWith("schedule:",StringComparison.Ordinal)&&(Mutations.Contains(action)||DomainReads.Contains(action)||action is "resolve_group_members" or "resolve_mention_targets" or "list_group_sessions"))return new("forbidden");
         var incoming = new NpcDotEvent(job.Scope, job.AccountId, job.ThreadId, job.SenderId, job.MessageId, "");
         async Task<NpcDotAccess.RouteAccess?> AuthorizedAsync()
         {
@@ -93,12 +96,21 @@ public sealed class NpcGroupAction(
                     return history.Reason=="history_unavailable"?await ReadHistoryAsync(job,request.Args,ct):history;
                 }
                 if(action=="list_schedules")return schedules is null?new("unavailable"):await schedules.ExecuteAsync(job,action,request.Args,access.Role=="super_admin",ct);
-                if(action=="list_group_sessions")
+                if(action=="list_group_sessions" || DomainReads.Contains(action))
                 {
                     var membership=await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
                         "verify_membership",JsonSerializer.SerializeToElement(new{}),false,Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct);
                     if(membership.Status!="ok")return new("forbidden",Reason:"membership_unverified");
-                    return await roster.ListAsync(request.Args,ct);
+                    var domainResult = action=="list_group_sessions" ? await roster.ListAsync(request.Args,ct)
+                        : action is "get_draft_readiness" or "get_draft_result"
+                        ? await new NpcDraftAutoWorkflow(db,job,zalo,config,integration,history,cards).ExecuteAsync(action,request.Args,Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct)
+                        : action=="get_draft_proposal"
+                        ? await new NpcDraftDomainWorkflow(db,job,zalo,integration,history).StatusAsync(request.Args,ct)
+                        : await new NpcDraftDomain(db,job,integration).ReadAsync(action,request.Args,ct);
+                    if (await AuthorizedAsync() is null || Math.Min(job.ExpiresAt,job.CreatedAt+deadline)<=Now ||
+                        !await db.NpcDotJobs.AsNoTracking().AnyAsync(x=>x.Id==job.Id&&x.Status=="waiting",ct))
+                        return new("forbidden",Reason:"domain_request_no_longer_authorized");
+                    return domainResult;
                 }
                 return await ForwardAsync(request.Args,access.Role is "admin" or "super_admin");
             }
@@ -142,10 +154,36 @@ public sealed class NpcGroupAction(
             else
             {
                 var scheduleAction=action is "create_schedule" or "cancel_schedule" or "manage_schedule";
-                result=scheduleAction?(schedules is null?new("unavailable"):await schedules.ExecuteAsync(job,action,request.Args,latest.Role=="super_admin",ct)):
+                var domainAction=DomainWrites.Contains(action);
+                if(domainAction)
+                {
+                    if(!config.GetValue("NpcDot:DraftDomainWritesEnabled",false))
+                        result=new("unavailable",Reason:"draft_domain_writes_disabled");
+                    else
+                    {
+                        var expires=Math.Min(job.ExpiresAt,job.CreatedAt+deadline);
+                        var membership=await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
+                            "verify_membership",JsonSerializer.SerializeToElement(new{}),false,expires,ct);
+                        if(membership.Status!="ok"||await AuthorizedAsync() is null||expires<=Now||
+                            !await db.NpcDotJobs.AsNoTracking().AnyAsync(x=>x.Id==job.Id&&x.Status=="waiting",ct))
+                            result=new("rejected",Reason:"domain_membership_or_request_unverified");
+                        else
+                        {
+                            var workflow=new NpcDraftDomainWorkflow(db,job,zalo,integration,history);
+                            result=action switch {
+                                "prepare_team_relationship"=>await workflow.PrepareAsync(request.Args,expires,ct),
+                                "commit_team_relationship"=>await workflow.CommitAsync(request.Args,ct),
+                                _=>await new NpcDraftAutoWorkflow(db,job,zalo,config,integration,history,cards)
+                                    .ExecuteAsync(action,request.Args,expires,ct)
+                            };
+                        }
+                    }
+                }
+                else result=scheduleAction?(schedules is null?new("unavailable"):await schedules.ExecuteAsync(job,action,request.Args,latest.Role=="super_admin",ct)):
                     await ForwardAsync(request.Args,latest.Role is "admin" or "super_admin");
-                if (result.Status == "ok" && !Regex.IsMatch(result.ReceiptId ?? "", scheduleAction?@"^[a-f0-9]{64}$":@"^[1-9]\d{0,159}$"))
+                if (result.Status == "ok" && !Regex.IsMatch(result.ReceiptId ?? "", scheduleAction||domainAction?@"^[a-f0-9]{64}$":@"^[1-9]\d{0,159}$"))
                     result = new("uncertain",Reason:"provider_receipt_missing");
+                else if(domainAction&&result.Status=="forbidden")result=result with{Status="rejected"};
                 else if(result.Status is not ("ok" or "rejected" or "uncertain" or "invalid" or "unavailable")) result=new("uncertain");
             }
         }

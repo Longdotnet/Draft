@@ -52,6 +52,11 @@ public sealed class NpcDraftIngress(
             return "settlement";
         if (ZaloAutoSessionConversationService.IsCreateSelectionCommand(question)) return "auto-entry";
         if (ZaloGroupLeaveCommand.Parse(question, true) != ZaloGroupLeaveAction.None) return "legacy";
+        // Compatibility ownership uses the existing authoritative draft policy,
+        // not a second list of command phrases. Keep strong explicit confirmations
+        // on the existing guarded path until the corresponding Dot tool is live.
+        if (!ZaloDraftConversationPolicy.IsReadinessQuestion(question) &&
+            ZaloDraftConversationPolicy.IsStrongDraftConfirmation(question)) return "legacy";
         var decision = ZaloBotIntelligence.ClassifyDeterministically(question);
         if (Regex.IsMatch(ZaloBotIntelligence.Normalize(question), @"^11(?:\s|$)")) return "legacy";
         if (decision.Intent is ZaloBotIntent.Unknown or ZaloBotIntent.GeneralChat or ZaloBotIntent.ModelInfo) return null;
@@ -75,9 +80,13 @@ public sealed class NpcDraftIngress(
         // different active poll, even if the quoted preview has since expired.
         if (original.Quote is { MessageId: { Length: > 0 } quotedId } quote && quote.SenderId == original.BotId)
         {
+            if(await NpcDraftDomainWorkflow.HasAnchorAsync(db,original,ct))return "dot";
             var anchor = await HasAutoSessionAnchorAsync(db, original.AccountId, original.GroupId, quotedId, ct);
             if (anchor && direct is null or "auto-entry") return "auto-quote";
         }
+        if(config.GetValue("NpcDot:DraftDomainWritesEnabled",false) &&
+            direct=="legacy" && SupportsDotDomainIntent(ZaloBotService.ExtractQuestion(original)))
+            return "dot";
         if (direct is not null) return direct;
         if (original.Quote is not null) return "dot";
         // A strongly addressed confirmation may continue a persisted legacy
@@ -93,6 +102,21 @@ public sealed class NpcDraftIngress(
                     original.GroupId, original.SenderId, 180, ct))) return "legacy";
         }
         return "dot";
+    }
+
+    internal static bool SupportsDotDomainIntent(string question)
+    {
+        // Migrate only capabilities with a typed tool. Preserve legacy numeric,
+        // approval and specialized exit workflows until their parity is verified.
+        if(ZaloDraftConversationPolicy.IsStrongDraftConfirmation(question))return false;
+        var decision=ZaloBotIntelligence.ClassifyDeterministically(question);
+        if(decision.Reason.StartsWith("numeric_command",StringComparison.Ordinal)||
+            decision.Reason=="exact_numeric_command")return false;
+        return decision.Intent is ZaloBotIntent.AutoDraft or ZaloBotIntent.TeamLineup or
+            ZaloBotIntent.TeamImage or ZaloBotIntent.Roster or ZaloBotIntent.MissingSlots or
+            ZaloBotIntent.SelfMembership or ZaloBotIntent.SessionSchedule ||
+            decision.Intent==ZaloBotIntent.TeamPreference &&
+            !ZaloTeamPreferenceExitSemanticInterpreter.LooksPotentialExitLanguage(question);
     }
 
     internal static async Task<bool> HasAutoSessionAnchorAsync(VolleyDraftDbContext db,
@@ -159,6 +183,8 @@ public sealed class NpcDraftIngress(
             {
                 dotAccepted = await db.NpcDotJobs.AsNoTracking().AnyAsync(j => j.Id == id, ct) ||
                     await relay.EnqueueAsync(turn with { Text = RedactVerificationCode(turn.Text), Original = null }, ct);
+                if(dotAccepted)
+                    await NpcDraftDomainWorkflow.BindConfirmationAsync(db,original,id,ct);
                 if (!dotAccepted)
                 {
                     owner = turn.Continuation || !NpcDotRouting.StrictGroup(config) ? "ambient" : "ignored";
