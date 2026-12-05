@@ -181,6 +181,12 @@ async def test_group_action_catalog_and_chain():
                 "list_group_sessions","get_session_roster","preview_team_relationship","prepare_team_relationship","get_draft_proposal","commit_team_relationship",
                 "get_draft_readiness","get_draft_result","prepare_auto_draft","commit_auto_draft","publish_draft_card","resolve_mention_targets","send_conditional_mentions",
                 "get_group_history_coverage","get_group_thread"} <= names
+        assert {"get_settlement","create_settlement","publish_settlement_card"} <= names
+        identity = (await call("tools/call", {"name": "get_current_user", "arguments": {}})).json()["result"]
+        assert not identity.get("isError", False), identity
+        info = identity["structuredContent"]
+        assert int(info["server_tool_count"]) == len(names)
+        assert set(info["server_tools"].split(",")) == names
         for name, args in [
             ("resolve_group_members", {"names":["@self","Pin"]}),
             ("list_group_sessions", {"local_date":"2026-12-05"}),
@@ -194,6 +200,9 @@ async def test_group_action_catalog_and_chain():
             ("prepare_auto_draft", {"session_id":"session1"}),
             ("commit_auto_draft", {"proposal_id":"a"*64}),
             ("publish_draft_card", {"session_id":"session1"}),
+            ("get_settlement", {"session_id":"session1"}),
+            ("create_settlement", {"session_id":"session1","amount_per_full_slot":60000}),
+            ("publish_settlement_card", {"session_id":"session1","view":"summary"}),
             ("resolve_mention_targets", {"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"exclude_self":True}),
             ("send_conditional_mentions", {"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"text":"Nhớ mang áo đội","exclude_self":True}),
             ("get_group_history", {"hours":6,"limit":30}),
@@ -222,6 +231,9 @@ async def test_group_action_catalog_and_chain():
             ("action",request_id,"prepare_auto_draft",{"session_id":"session1"}),
             ("action",request_id,"commit_auto_draft",{"proposal_id":"a"*64}),
             ("action",request_id,"publish_draft_card",{"session_id":"session1"}),
+            ("action",request_id,"get_settlement",{"session_id":"session1","view":"payments"}),
+            ("action",request_id,"create_settlement",{"session_id":"session1","amount_per_full_slot":60000}),
+            ("action",request_id,"publish_settlement_card",{"session_id":"session1","view":"summary"}),
             ("action",request_id,"resolve_mention_targets",{"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"exclude_self":True}),
             ("action",request_id,"send_conditional_mentions",{"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"text":"Nhớ mang áo đội","exclude_self":True}),
             ("action",request_id,"group_history",{"hours":6,"limit":30}),

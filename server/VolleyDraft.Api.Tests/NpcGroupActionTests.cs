@@ -585,6 +585,97 @@ public sealed class NpcGroupActionTests
         Assert.Equal(1,await db.NpcDotJobs.CountAsync(ct));
     }
 
+    [Fact]
+    public async Task Settlement_domain_preserves_scope_permissions_cash_and_receipts()
+    {
+        var ct=CancellationToken.None;
+        await using var connection=new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        await using var db=new VolleyDraftDbContext(new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync(ct);
+        var schema=new NpcDotSchema();await schema.EnsureAsync(db,ct);
+        var config=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
+            ["NpcDot:Enabled"]="true",["NpcDot:HostEnabled"]="true",["NpcDot:AccountId"]="100",
+            ["NpcDot:OwnerId"]="200",["NPC_DOT_API_KEY"]=new string('a',32),
+            ["NpcDot:DraftDomainWritesEnabled"]="true",["Public:BaseUrl"]="https://draft.example.test"
+        }).Build();
+        db.Users.Add(new User{Id="admin",Email="settlement-domain@example.test"});
+        db.ZaloConnections.Add(new ZaloConnection{Id="conn",AdminUserId="admin",AccountZaloId="100"});
+        db.MatchSessions.AddRange(
+            new MatchSession{Id="session",Name="Trận test",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="500",BotEnabled=true,BotOperatorZaloUserIdsJson="[\"200\"]"},
+            new MatchSession{Id="foreign",Name="Nhóm khác",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="501",BotEnabled=true,BotOperatorZaloUserIdsJson="[\"200\"]"});
+        db.PlayerProfiles.Add(new PlayerProfile{Id="profile",ZaloUserId="300",DisplayName="Pin"});
+        db.SessionPlayers.AddRange(new SessionPlayer{Id="player",SessionId="session",DisplayName="Pin",PlayerProfileId="profile"},
+            new SessionPlayer{Id="guest",SessionId="session",DisplayName="Guest",IsPresent=true},
+            new SessionPlayer{Id="absent",SessionId="session",DisplayName="Absent",IsPresent=false});
+        await db.SaveChangesAsync(ct);
+        var access=new NpcDotAccess(db,config);
+        await access.ExecuteCommandAsync("100","200","private","200","grant","/npc grant 300 member",ct);
+        async Task<NpcDotJob> Add(string id,string actor="200")
+        {
+            var route=await access.ResolveAsync(new NpcDotEvent("group","100","500",actor,id,"test"),ct);
+            var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var j=new NpcDotJob{Id=id,Scope="group",AccountId="100",ThreadId="500",SenderId=actor,MessageId=id,
+                RequestId="req_"+id.PadLeft(32,'0'),Status="waiting",RouteFingerprint=route!.Fingerprint,
+                TextFingerprint="test",CreatedAt=now,ExpiresAt=now+180,NextAt=now};
+            db.NpcDotJobs.Add(j);await db.SaveChangesAsync(ct);return j;
+        }
+        var sent=0;var delivered=true;var membership=true;
+        using var client=new HttpClient(new Handler(async req=>{
+            var body=await req.Content!.ReadFromJsonAsync<JsonElement>(ct);
+            Assert.Equal("500",body.GetProperty("groupId").GetString());
+            if(req.RequestUri!.AbsolutePath=="/v1/npc-group-actions")
+            {
+                Assert.Equal("verify_membership",body.GetProperty("action").GetString());
+                return new(HttpStatusCode.OK){Content=JsonContent.Create(new{status=membership?"ok":"rejected"})};
+            }
+            Assert.Equal("/v1/group-messages",req.RequestUri.AbsolutePath);
+            Assert.Equal("settlement.png",body.GetProperty("imageFileName").GetString());
+            var bytes=Convert.FromBase64String(body.GetProperty("imageBase64").GetString()!);
+            Assert.Equal(new byte[]{137,80,78,71,13,10,26,10},bytes.Take(8).ToArray());
+            sent++;
+            return new(HttpStatusCode.OK){Content=JsonContent.Create(new{sent=true,mock=false,messageId=(9000+sent).ToString(),imageDelivered=delivered})};
+        })){BaseAddress=new Uri("http://localhost:3000/")};
+        var service=new NpcGroupAction(db,config,schema,new ZaloBridgeClient(client),NullLogger<NpcGroupAction>.Instance);
+        Task<NpcGroupActionResult> Call(NpcDotJob j,string action,object args)=>service.ExecuteAsync(new(j.RequestId,action,JsonSerializer.SerializeToElement(args)),ct);
+        var fee=new{session_id="session",amount_per_full_slot=60000};
+        var member=await Add("101","300");
+        Assert.Equal("rejected",(await Call(member,"create_settlement",fee)).Status);
+        Assert.Equal("rejected",(await Call(await Add("102"),"create_settlement",new{session_id="foreign",amount_per_full_slot=60000})).Status);
+        Assert.Equal("invalid",(await Call(await Add("103"),"create_settlement",new{session_id="session",amount_per_full_slot=-1})).Status);
+        Assert.Empty(await db.MatchSettlements.ToListAsync(ct));
+        var owner=await Add("104");
+        var created=await Call(owner,"create_settlement",fee);
+        Assert.Equal("ok",created.Status);Assert.True(created.Data!.Value.GetProperty("applied").GetBoolean());
+        Assert.Equal(120000m,created.Data.Value.GetProperty("total_due").GetDecimal());
+        Assert.Equal(created.ReceiptId,(await Call(owner,"create_settlement",fee)).ReceiptId);
+        Assert.Equal("conflict",(await Call(owner,"create_settlement",new{session_id="session",amount_per_full_slot=90000})).Status);
+        Assert.Equal("rejected",(await Call(await Add("105"),"create_settlement",new{session_id="session",amount_per_full_slot=90000})).Status);
+        var saved=await db.MatchSettlements.AsNoTracking().Include(x=>x.Entries).SingleAsync(ct);
+        Assert.Equal(60000m,saved.AmountPerFullSlot);Assert.Equal(2,saved.Entries.Count);
+        Assert.All(saved.Entries,x=>Assert.Equal(SettlementPaymentStatus.Unpaid,x.PaymentStatus));
+        var read=await Call(member,"get_settlement",new{session_id="session",view="payments"});
+        Assert.Equal("ok",read.Status);Assert.Equal(2,read.Data!.Value.GetProperty("entries").GetArrayLength());
+        Assert.DoesNotContain("zalo",read.Data.Value.GetRawText(),StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("forbidden",(await Call(member,"get_settlement",new{session_id="session",view="summary"})).Status);
+        Assert.Equal("ok",(await Call(owner,"get_settlement",new{session_id="session",view="summary"})).Status);
+        Assert.Equal("rejected",(await Call(member,"publish_settlement_card",new{session_id="session",view="summary"})).Status);
+        Assert.Equal(0,sent);
+        var publish=await Add("106");
+        var card=await Call(publish,"publish_settlement_card",new{session_id="session",view="payments"});
+        Assert.Equal("ok",card.Status);Assert.Equal("9001",card.Data!.Value.GetProperty("provider_message_id").GetString());
+        Assert.Equal(card.ReceiptId,(await Call(publish,"publish_settlement_card",new{session_id="session",view="payments"})).ReceiptId);
+        Assert.Equal(1,sent);
+        delivered=false;
+        var unknown=await Add("107");
+        Assert.Equal("uncertain",(await Call(unknown,"publish_settlement_card",new{session_id="session",view="summary"})).Status);
+        Assert.Equal("uncertain",(await Call(unknown,"publish_settlement_card",new{session_id="session",view="summary"})).Status);
+        Assert.Equal(2,sent);
+        membership=false;
+        Assert.Equal("forbidden",(await Call(owner,"get_settlement",new{session_id="session"})).Status);
+        Assert.Single(await db.MatchSettlements.ToListAsync(ct));
+    }
+
     private sealed class Handler(Func<HttpRequestMessage,Task<HttpResponseMessage>> send):HttpMessageHandler
     { protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)=>send(request); }
 }

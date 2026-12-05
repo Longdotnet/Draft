@@ -19,8 +19,8 @@ public sealed class NpcGroupAction(
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly HashSet<string> HistoryQueries = ["group_history_search","group_history_coverage","group_history_thread"];
-    private static readonly HashSet<string> DomainReads = ["get_session_roster","preview_team_relationship","get_draft_proposal","get_draft_readiness","get_draft_result"];
-    private static readonly HashSet<string> DomainWrites = ["prepare_team_relationship","commit_team_relationship","prepare_auto_draft","commit_auto_draft","publish_draft_card"];
+    private static readonly HashSet<string> DomainReads = ["get_session_roster","preview_team_relationship","get_draft_proposal","get_draft_readiness","get_draft_result","get_settlement"];
+    private static readonly HashSet<string> DomainWrites = ["prepare_team_relationship","commit_team_relationship","prepare_auto_draft","commit_auto_draft","publish_draft_card","create_settlement","publish_settlement_card"];
     private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules","resolve_group_members","list_group_sessions","resolve_mention_targets",..HistoryQueries,..DomainReads];
     private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule","manage_schedule","send_conditional_mentions",..DomainWrites];
     private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule","manage_schedule",..HistoryQueries];
@@ -102,6 +102,8 @@ public sealed class NpcGroupAction(
                         "verify_membership",JsonSerializer.SerializeToElement(new{}),false,Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct);
                     if(membership.Status!="ok")return new("forbidden",Reason:"membership_unverified");
                     var domainResult = action=="list_group_sessions" ? await roster.ListAsync(request.Args,ct)
+                        : action=="get_settlement"
+                        ? await new NpcSettlementDomain(db,job,zalo,config,integration).ExecuteAsync(action,request.Args,Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct)
                         : action is "get_draft_readiness" or "get_draft_result"
                         ? await new NpcDraftAutoWorkflow(db,job,zalo,config,integration,history,cards).ExecuteAsync(action,request.Args,Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct)
                         : action=="get_draft_proposal"
@@ -173,6 +175,7 @@ public sealed class NpcGroupAction(
                             result=action switch {
                                 "prepare_team_relationship"=>await workflow.PrepareAsync(request.Args,expires,ct),
                                 "commit_team_relationship"=>await workflow.CommitAsync(request.Args,ct),
+                                "create_settlement" or "publish_settlement_card"=>await new NpcSettlementDomain(db,job,zalo,config,integration).ExecuteAsync(action,request.Args,expires,ct),
                                 _=>await new NpcDraftAutoWorkflow(db,job,zalo,config,integration,history,cards)
                                     .ExecuteAsync(action,request.Args,expires,ct)
                             };
