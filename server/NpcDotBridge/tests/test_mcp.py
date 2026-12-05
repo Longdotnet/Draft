@@ -181,7 +181,8 @@ async def test_group_action_catalog_and_chain():
                 "list_group_sessions","get_session_roster","preview_team_relationship","prepare_team_relationship","get_draft_proposal","commit_team_relationship",
                 "get_draft_readiness","get_draft_result","prepare_auto_draft","commit_auto_draft","publish_draft_card","resolve_mention_targets","send_conditional_mentions",
                 "get_group_history_coverage","get_group_thread"} <= names
-        assert {"get_settlement","create_settlement","publish_settlement_card"} <= names
+        assert {"get_settlement","create_settlement","publish_settlement_card","prepare_settlement_payment","commit_settlement_payment"} <= names
+        assert {"get_captains","prepare_manual_captains","commit_manual_captains"} <= names
         assert {"list_upcoming_sessions","get_session_details","get_payment_qr","get_incomplete_profiles","sync_session_poll"} <= names
         identity = (await call("tools/call", {"name": "get_current_user", "arguments": {}})).json()["result"]
         assert not identity.get("isError", False), identity
@@ -207,7 +208,12 @@ async def test_group_action_catalog_and_chain():
             ("commit_auto_draft", {"proposal_id":"a"*64}),
             ("publish_draft_card", {"session_id":"session1"}),
             ("get_settlement", {"session_id":"session1"}),
+            ("get_captains", {"session_id":"session1"}),
+            ("prepare_manual_captains", {"session_id":"session1","player_ids":["p1","p2","p3"]}),
+            ("commit_manual_captains", {"proposal_id":"a"*64}),
             ("create_settlement", {"session_id":"session1","amount_per_full_slot":60000}),
+            ("prepare_settlement_payment", {"session_id":"session1","entry_id":"entry1","paid":True,"amount_received":65000}),
+            ("commit_settlement_payment", {"proposal_id":"a"*64}),
             ("publish_settlement_card", {"session_id":"session1","view":"summary"}),
             ("resolve_mention_targets", {"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"exclude_self":True}),
             ("send_conditional_mentions", {"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"text":"Nhớ mang áo đội","exclude_self":True}),
@@ -243,7 +249,12 @@ async def test_group_action_catalog_and_chain():
             ("action",request_id,"commit_auto_draft",{"proposal_id":"a"*64}),
             ("action",request_id,"publish_draft_card",{"session_id":"session1"}),
             ("action",request_id,"get_settlement",{"session_id":"session1","view":"payments"}),
+            ("action",request_id,"get_captains",{"session_id":"session1"}),
+            ("action",request_id,"prepare_manual_captains",{"session_id":"session1","player_ids":["p1","p2","p3"]}),
+            ("action",request_id,"commit_manual_captains",{"proposal_id":"a"*64}),
             ("action",request_id,"create_settlement",{"session_id":"session1","amount_per_full_slot":60000}),
+            ("action",request_id,"prepare_settlement_payment",{"session_id":"session1","entry_id":"entry1","paid":True,"amount_received":65000}),
+            ("action",request_id,"commit_settlement_payment",{"proposal_id":"a"*64}),
             ("action",request_id,"publish_settlement_card",{"session_id":"session1","view":"summary"}),
             ("action",request_id,"resolve_mention_targets",{"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"exclude_self":True}),
             ("action",request_id,"send_conditional_mentions",{"target":{"kind":"poll","poll_id":"123","option_ids":["1"]},"text":"Nhớ mang áo đội","exclude_self":True}),

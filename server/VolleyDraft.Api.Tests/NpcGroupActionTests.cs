@@ -327,7 +327,8 @@ public sealed class NpcGroupActionTests
                 if(body.GetProperty("action").GetString()=="verify_membership")
                     return new(HttpStatusCode.OK){Content=JsonContent.Create(new{status="ok"})};
                 Assert.Equal("quote_reply",body.GetProperty("action").GetString());
-                Assert.Contains("Court Index",body.GetProperty("args").GetProperty("text").GetString());
+                Assert.True(body.GetProperty("args").GetProperty("text").GetString()!.Contains("Court Index") ||
+                    body.GetProperty("args").GetProperty("text").GetString()!.Contains("Chọn đại diện"));
                 return new(HttpStatusCode.OK){Content=JsonContent.Create(new{status="ok",receiptId=(8000+ ++quotes).ToString()})};
             }
             if(req.RequestUri.AbsolutePath=="/v1/groups/500/roles")
@@ -352,16 +353,36 @@ public sealed class NpcGroupActionTests
         Task<NpcGroupActionResult> Execute(NpcDotJob job,string action,JsonElement payload)=>service.ExecuteAsync(new(job.RequestId,action,payload),ct);
         var member=await Add("21","300");
         Assert.Equal("rejected",(await Execute(member,"prepare_auto_draft",args)).Status);
+        var captainJob=await Add("25");
+        var eligible=await Execute(captainJob,"get_captains",args);
+        Assert.Equal("ok",eligible.Status);
+        var ids=eligible.Data!.Value.GetProperty("eligible_players").EnumerateArray().Take(3)
+            .Select(p=>p.GetProperty("player_id").GetString()!).ToArray();
+        Assert.Equal(3,ids.Length);
+        var captainArgs=JsonSerializer.SerializeToElement(new{session_id=sessionId,player_ids=ids});
+        Assert.Equal("rejected",(await Execute(member,"prepare_manual_captains",captainArgs)).Status);
+        var captainPreview=await Execute(captainJob,"prepare_manual_captains",captainArgs);
+        Assert.Equal("ok",captainPreview.Status);Assert.Equal(1,quotes);
+        var captainProposal=JsonSerializer.SerializeToElement(new{proposal_id=captainPreview.ReceiptId});
+        Assert.Equal("actual_confirmation_required",(await Execute(captainJob,"commit_manual_captains",captainProposal)).Reason);
+        var captainApproval=await Add("26");
+        await NpcDraftDomainWorkflow.BindConfirmationAsync(db,new ZaloIncomingMessageEvent("100","100","500",captainApproval.MessageId,"200","Actor","đồng ý",[],true,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),new("8001","100","Bott","preview","text",null,null)),captainApproval.Id,ct);
+        var captainResult=await Execute(captainApproval,"commit_manual_captains",captainProposal);
+        Assert.Equal("ok",captainResult.Status);
+        Assert.Equal("CaptainSelection",captainResult.Data!.Value.GetProperty("status").GetString());
+        Assert.Equal(ids,(await db.Teams.AsNoTracking().Where(t=>t.SessionId==sessionId).OrderBy(t=>t.Name)
+            .Select(t=>t.CaptainSessionPlayerId).ToListAsync(ct)).ToArray());
+        Assert.Equal(captainResult.ReceiptId,(await Execute(captainApproval,"commit_manual_captains",captainProposal)).ReceiptId);
         var source=await Add("22");
         var ready=await Execute(source,"get_draft_readiness",args);
         Assert.Equal("ok",ready.Status);Assert.True(ready.Data!.Value.GetProperty("ready").GetBoolean());
         Assert.Equal("rejected",(await Execute(source,"get_draft_result",args)).Status);
         var prepare=await Execute(source,"prepare_auto_draft",args);
-        Assert.Equal("ok",prepare.Status);Assert.Equal(1,quotes);Assert.Equal(0,imageCalls);
+        Assert.Equal("ok",prepare.Status);Assert.Equal(2,quotes);Assert.Equal(0,imageCalls);
         var proposal=JsonSerializer.SerializeToElement(new{proposal_id=prepare.ReceiptId});
         Assert.Equal("actual_confirmation_required",(await Execute(source,"commit_auto_draft",proposal)).Reason);
         var approved=await Add("23");
-        await NpcDraftDomainWorkflow.BindConfirmationAsync(db,new ZaloIncomingMessageEvent("100","100","500",approved.MessageId,"200","Actor","đồng ý",[],true,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),new("8001","100","Bott","preview","text",null,null)),approved.Id,ct);
+        await NpcDraftDomainWorkflow.BindConfirmationAsync(db,new ZaloIncomingMessageEvent("100","100","500",approved.MessageId,"200","Actor","đồng ý",[],true,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),new("8002","100","Bott","preview","text",null,null)),approved.Id,ct);
         var metadata=new Dictionary<string,object>();await NpcDraftDomainWorkflow.AddBoundMetadataAsync(db,approved,metadata,ct);
         Assert.Equal("auto_draft",metadata["draft_proposal_kind"]);
         var commit=await Execute(approved,"commit_auto_draft",proposal);
@@ -373,6 +394,7 @@ public sealed class NpcGroupActionTests
         Assert.Equal(commit.ReceiptId,(await Execute(approved,"commit_auto_draft",proposal)).ReceiptId);
         Assert.Equal(1,imageCalls);
         Assert.Equal(SessionStatus.Finished,(await db.MatchSessions.AsNoTracking().SingleAsync(x=>x.Id==sessionId,ct)).Status);
+        Assert.Equal("draft_already_started",(await Execute(await Add("27"),"prepare_manual_captains",captainArgs)).Reason);
         Assert.Equal(6,await db.DraftSlots.CountAsync(x=>x.SessionId==sessionId&&x.AssignedTeamId!=null,ct));
         Assert.Single(await db.ZaloBotActionHistory.Where(x=>x.SessionId==sessionId&&x.ActionType=="AutoDraft").ToListAsync(ct));
         var resend=await Add("24");
@@ -620,12 +642,14 @@ public sealed class NpcGroupActionTests
                 TextFingerprint="test",CreatedAt=now,ExpiresAt=now+180,NextAt=now};
             db.NpcDotJobs.Add(j);await db.SaveChangesAsync(ct);return j;
         }
-        var sent=0;var delivered=true;var membership=true;
+        var sent=0;var delivered=true;var membership=true;var quotes=0;
         using var client=new HttpClient(new Handler(async req=>{
             var body=await req.Content!.ReadFromJsonAsync<JsonElement>(ct);
             Assert.Equal("500",body.GetProperty("groupId").GetString());
             if(req.RequestUri!.AbsolutePath=="/v1/npc-group-actions")
             {
+                if(body.GetProperty("action").GetString()=="quote_reply")
+                    return new(HttpStatusCode.OK){Content=JsonContent.Create(new{status="ok",receiptId=(8000+ ++quotes).ToString()})};
                 Assert.Equal("verify_membership",body.GetProperty("action").GetString());
                 return new(HttpStatusCode.OK){Content=JsonContent.Create(new{status=membership?"ok":"rejected"})};
             }
@@ -659,6 +683,21 @@ public sealed class NpcGroupActionTests
         Assert.DoesNotContain("zalo",read.Data.Value.GetRawText(),StringComparison.OrdinalIgnoreCase);
         Assert.Equal("forbidden",(await Call(member,"get_settlement",new{session_id="session",view="summary"})).Status);
         Assert.Equal("ok",(await Call(owner,"get_settlement",new{session_id="session",view="summary"})).Status);
+        var entry=saved.Entries.Single(e=>e.SessionPlayerId=="player");
+        var payment=new{session_id="session",entry_id=entry.Id,paid=true,amount_received=65000};
+        Assert.Equal("rejected",(await Call(member,"prepare_settlement_payment",payment)).Status);
+        var prepareJob=await Add("108");
+        var prepared=await Call(prepareJob,"prepare_settlement_payment",payment);
+        Assert.Equal("ok",prepared.Status);
+        Assert.False(prepared.Data!.Value.GetProperty("applied").GetBoolean());
+        var proposal=new{proposal_id=prepared.ReceiptId};
+        Assert.Equal("rejected",(await Call(prepareJob,"commit_settlement_payment",proposal)).Status);
+        var approved=await Add("109");
+        await NpcDraftDomainWorkflow.BindConfirmationAsync(db,new ZaloIncomingMessageEvent("100","100","500",approved.MessageId,"200","Actor","đồng ý",[],true,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),new("8001","100","Bott","preview","text",null,null)),approved.Id,ct);
+        var paid=await Call(approved,"commit_settlement_payment",proposal);
+        Assert.Equal("ok",paid.Status);
+        Assert.Equal(65000m,paid.Data!.Value.GetProperty("actual_paid_amount").GetDecimal());
+        Assert.Equal(paid.ReceiptId,(await Call(approved,"commit_settlement_payment",proposal)).ReceiptId);
         Assert.Equal("rejected",(await Call(member,"publish_settlement_card",new{session_id="session",view="summary"})).Status);
         Assert.Equal(0,sent);
         var publish=await Add("106");

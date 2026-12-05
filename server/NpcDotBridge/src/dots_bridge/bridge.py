@@ -637,7 +637,8 @@ class DotsBridge:
             raise BridgeError("group_action_unavailable", "Native group actions are not connected.", 503)
         allowed = {"react", "list_polls", "read_poll", "vote_poll", "create_reminder", "list_reminders", "resolve_group_members",
                    "list_group_sessions", "get_session_roster", "preview_team_relationship", "prepare_team_relationship", "get_draft_proposal", "commit_team_relationship", "get_draft_readiness", "get_draft_result", "prepare_auto_draft", "commit_auto_draft", "publish_draft_card", "resolve_mention_targets", "send_conditional_mentions",
-                   "get_settlement", "create_settlement", "publish_settlement_card",
+                   "get_settlement", "create_settlement", "publish_settlement_card", "prepare_settlement_payment", "commit_settlement_payment",
+                   "get_captains", "prepare_manual_captains", "commit_manual_captains",
                    "get_session_details", "list_upcoming_sessions", "get_payment_qr", "get_incomplete_profiles", "sync_session_poll",
                    "send_file", "send_video", "send_voice", "group_history",
                    "group_history_search", "group_history_coverage", "group_history_thread",

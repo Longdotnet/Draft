@@ -352,7 +352,7 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "For drafting a match, resolve its exact session_id from list_group_sessions, then get_draft_readiness. "
             "Use prepare_auto_draft only on an explicit request to divide the teams; it checks the actor, refreshes the poll "
             "and sends the actual confirmation prompt. On a new provider-bound confirmation, choose commit_auto_draft "
-            "when metadata.draft_proposal_kind is auto_draft, or commit_team_relationship when team_relationship. "
+            "when metadata.draft_proposal_kind is auto_draft, commit_team_relationship when team_relationship, commit_settlement_payment when settlement_payment, or commit_manual_captains when manual_captains. "
             "A completed draft and a delivered image are separate outcomes: only image_delivery_status=delivered proves "
             "Court Index image delivery. If a match already has teams, use get_draft_result or publish_draft_card, not draft again. "
             "Do not ask users to type a numeric command. When image delivery is unconfirmed do not automatically resend; "
@@ -1002,6 +1002,25 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             return await native(request_id,"publish_draft_card",session_id=session_id)
 
         @mcp.tool(**read_opts)
+        async def get_captains(request_id: RequestId,
+            session_id: Annotated[str,Field(min_length=1,max_length=100)]) -> dict[str, Any]:
+            """Read existing team captains and actual eligible session player IDs. Never choose players by guessing IDs."""
+            return await native(request_id,"get_captains",session_id=session_id)
+
+        @mcp.tool(**write_opts)
+        async def prepare_manual_captains(request_id: RequestId,
+            session_id: Annotated[str,Field(min_length=1,max_length=100)],
+            player_ids: Annotated[list[Annotated[str,Field(min_length=1,max_length=100)]],Field(min_length=1,max_length=12)]) -> dict[str, Any]:
+            """For an explicit organizer request to choose captains, resolve exact eligible IDs with get_captains in team order. Sends confirmation preview, no saved change; never use for already drafted or started sessions."""
+            return await native(request_id,"prepare_manual_captains",session_id=session_id,player_ids=player_ids)
+
+        @mcp.tool(**write_opts)
+        async def commit_manual_captains(request_id: RequestId,
+            proposal_id: Annotated[str,Field(pattern=r"^[a-f0-9]{64}$")]) -> dict[str, Any]:
+            """Only on a new event with metadata.draft_proposal_kind=manual_captains, draft_proposal_status=confirmed and exact draft_proposal_id. Existing engine validates relationships and shared slots. status ok and applied=true prove saved captains, not completed draft. Never retry uncertain execution."""
+            return await native(request_id,"commit_manual_captains",proposal_id=proposal_id)
+
+        @mcp.tool(**read_opts)
         async def get_settlement(request_id: RequestId,
             session_id: Annotated[str,Field(min_length=1,max_length=100)],
             view: Literal["payments","summary"]="payments") -> dict[str, Any]:
@@ -1014,6 +1033,20 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             amount_per_full_slot: Annotated[int,Field(gt=0,le=9999999999999999)]) -> dict[str, Any]:
             """Open a new payment book through the existing settlement service for an explicit organizer request specifying the VND fee per full slot. It does not transfer money, mark payments, update a book, or reopen a closed book. Success requires status ok and applied=true."""
             return await native(request_id,"create_settlement",session_id=session_id,amount_per_full_slot=amount_per_full_slot)
+
+        @mcp.tool(**write_opts)
+        async def prepare_settlement_payment(request_id: RequestId,
+            session_id: Annotated[str,Field(min_length=1,max_length=100)],
+            entry_id: Annotated[str,Field(min_length=1,max_length=100)],
+            paid: bool, amount_received: Annotated[int,Field(ge=0,le=9999999999999999)]) -> dict[str, Any]:
+            """For an explicit organizer request to record or correct a payment, select an exact entry_id from get_settlement payments. Require actual amount received in VND, or use amount_due only if organizer explicitly says paid in full. For unpaid use zero. Never infer payment from reminders or screenshots. Sends a real confirmation preview without changing money or slots."""
+            return await native(request_id,"prepare_settlement_payment",session_id=session_id,entry_id=entry_id,paid=paid,amount_received=amount_received)
+
+        @mcp.tool(**write_opts)
+        async def commit_settlement_payment(request_id: RequestId,
+            proposal_id: Annotated[str,Field(pattern=r"^[a-f0-9]{64}$")]) -> dict[str, Any]:
+            """Only on a new event with metadata.draft_proposal_kind=settlement_payment, draft_proposal_status=confirmed and exact draft_proposal_id. Records payment via existing cash accounting, never transfers money. Status ok and applied=true prove the saved payment. Never retry uncertain execution."""
+            return await native(request_id,"commit_settlement_payment",proposal_id=proposal_id)
 
         @mcp.tool(**write_opts)
         async def publish_settlement_card(request_id: RequestId,

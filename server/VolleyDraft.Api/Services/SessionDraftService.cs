@@ -5740,7 +5740,7 @@ public sealed class SessionDraftService(VolleyDraftDbContext db)
             .First();
     }
 
-    private static bool IsValidCaptain(SessionPlayer player)
+    internal static bool IsValidCaptain(SessionPlayer player)
     {
         return player.IsPresent && (player.IsCaptainEligible || player.IsInsideSharedSlot);
     }
