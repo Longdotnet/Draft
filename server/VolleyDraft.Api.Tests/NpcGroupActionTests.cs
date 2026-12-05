@@ -785,6 +785,106 @@ public sealed class NpcGroupActionTests
         Assert.Equal("forbidden",(await Call("list_upcoming_sessions",new{days=7})).Status);
     }
 
+    [Fact]
+    public async Task Dot_waitlist_profile_history_and_activity_preserve_actual_actor_and_group_scope()
+    {
+        var ct=CancellationToken.None;
+        await using var connection=new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        await using var db=new VolleyDraftDbContext(new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync(ct);
+        var schema=new NpcDotSchema();await schema.EnsureAsync(db,ct);
+        var config=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
+            ["NpcDot:Enabled"]="true",["NpcDot:HostEnabled"]="true",["NpcDot:AccountId"]="100",
+            ["NpcDot:OwnerId"]="200",["NPC_DOT_API_KEY"]=new string('a',32),["NpcDot:DraftDomainWritesEnabled"]="true"
+        }).Build();
+        db.Users.Add(new User{Id="admin",Email="waitlist-activity@example.test"});
+        db.ZaloConnections.Add(new ZaloConnection{Id="conn",AdminUserId="admin",AccountZaloId="100"});
+        db.MatchSessions.AddRange(
+            new MatchSession{Id="session",Name="Test",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="500",
+                BotEnabled=true,StartTime=DateTimeOffset.UtcNow.AddDays(1),TeamCount=3,TeamSize=2,BotOperatorZaloUserIdsJson="[\"200\"]"},
+            new MatchSession{Id="foreign",Name="Foreign",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="501",
+                BotEnabled=true,StartTime=DateTimeOffset.UtcNow.AddDays(1)});
+        db.ZaloGroupMembers.AddRange(
+            new ZaloGroupMember{Id="owner",ZaloConnectionId="conn",GroupId="500",ZaloUserId="200",DisplayName="Owner"},
+            new ZaloGroupMember{Id="member",ZaloConnectionId="conn",GroupId="500",ZaloUserId="300",DisplayName="Member"},
+            new ZaloGroupMember{Id="other",ZaloConnectionId="conn",GroupId="501",ZaloUserId="400",DisplayName="Foreign member"});
+        db.SessionPlayers.Add(new SessionPlayer{Id="player",SessionId="session",DisplayName="Player",Gender=PlayerGender.Unknown});
+        db.SessionPlayers.Add(new SessionPlayer{Id="foreign-player",SessionId="foreign",DisplayName="Foreign player"});
+        await db.SaveChangesAsync(ct);
+        var access=new NpcDotAccess(db,config);
+        await access.ExecuteCommandAsync("100","200","private","200","grant","/npc grant 300 member",ct);
+        async Task<NpcDotJob> Add(string id,string actor="200")
+        {
+            var route=await access.ResolveAsync(new NpcDotEvent("group","100","500",actor,id,"test"),ct);
+            var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var j=new NpcDotJob{Id=id,Scope="group",AccountId="100",ThreadId="500",SenderId=actor,MessageId=id,
+                RequestId="req_"+id.PadLeft(32,'0'),Status="waiting",RouteFingerprint=route!.Fingerprint,
+                TextFingerprint="test",CreatedAt=now,ExpiresAt=now+180,NextAt=now};
+            db.NpcDotJobs.Add(j);await db.SaveChangesAsync(ct);return j;
+        }
+        var sends=0;var verified=true;
+        using var client=new HttpClient(new Handler(async req=>{
+            var body=await req.Content!.ReadFromJsonAsync<JsonElement>(ct);
+            Assert.Equal("500",body.GetProperty("groupId").GetString());
+            if(req.RequestUri!.AbsolutePath=="/v1/npc-group-actions")
+            {
+                Assert.Equal("verify_membership",body.GetProperty("action").GetString());
+                return new(HttpStatusCode.OK){Content=JsonContent.Create(new{status=verified?"ok":"rejected"})};
+            }
+            Assert.Equal("/v1/group-messages",req.RequestUri.AbsolutePath);
+            sends++;
+            return new(HttpStatusCode.OK){Content=JsonContent.Create(new{sent=true,mock=false,messageId=(9000+sends).ToString()})};
+        })){BaseAddress=new Uri("http://localhost:3000/")};
+        var bridge=new ZaloBridgeClient(client);
+        var history=new ZaloBotActionHistoryService(db,NullLogger<ZaloBotActionHistoryService>.Instance);
+        var waitlist=new SessionWaitlistService(db,bridge,null!,history,config,NullLogger<SessionWaitlistService>.Instance);
+        var service=new NpcGroupAction(db,config,schema,bridge,NullLogger<NpcGroupAction>.Instance,history:history,waitlists:waitlist);
+        Task<NpcGroupActionResult> Call(NpcDotJob j,string action,object args)=>service.ExecuteAsync(new(j.RequestId,action,JsonSerializer.SerializeToElement(args)),ct);
+        var owner=await Add("101");var member=await Add("102","300");
+        Assert.Equal("forbidden",(await Call(member,"list_member_activity",new{days=90,filter="least_active",page=1,page_size=10})).Status);
+        Assert.Equal("unavailable",(await Call(member,"get_my_activity",new{days=90})).Status);
+        db.ZaloActivityBackfillJobs.Add(new ZaloActivityBackfillJob{Id="sync",ZaloConnectionId="conn",GroupId="500",
+            Status=ZaloActivityBackfillStatus.CompletedWithLimitations,Stage=ZaloActivityBackfillStage.Completed});
+        await db.SaveChangesAsync(ct);
+        var all=await Call(owner,"list_member_activity",new{days=90,filter="no_vote",page=1,page_size=10});
+        Assert.Equal("ok",all.Status);Assert.Equal(2,all.Data!.Value.GetProperty("items").GetArrayLength());
+        Assert.DoesNotContain("Foreign member",all.Data.Value.GetRawText());
+        Assert.DoesNotContain("ZaloUserId",all.Data.Value.GetRawText(),StringComparison.OrdinalIgnoreCase);
+        var self=await Call(member,"get_my_activity",new{days=90});
+        Assert.Equal("ok",self.Status);Assert.Equal("Member",Assert.Single(self.Data!.Value.GetProperty("items").EnumerateArray()).GetProperty("name").GetString());
+        Assert.Equal("invalid",(await Call(member,"get_my_activity",new{days=90,actor_id="200"})).Status);
+        Assert.Equal("forbidden",(await Call(member,"get_activity_sync_status",new{})).Status);
+        Assert.Equal("ok",(await Call(owner,"get_activity_sync_status",new{})).Status);
+        Assert.Equal("rejected",(await Call(member,"get_waitlist",new{session_id="foreign"})).Status);
+        Assert.Equal("invalid",(await Call(await Add("103","300"),"manage_my_waitlist",new{session_id="session",operation="join",actor_id="200"})).Status);
+        var joinJob=await Add("104","300");
+        var joined=await Call(joinJob,"manage_my_waitlist",new{session_id="session",operation="join"});
+        Assert.Equal("ok",joined.Status);Assert.Equal("Invited",joined.Data!.Value.GetProperty("status").GetString());
+        Assert.Equal(1,sends);Assert.False(joined.Data.Value.GetProperty("invitation_delivery_verified").GetBoolean());
+        Assert.Equal(joined.ReceiptId,(await Call(joinJob,"manage_my_waitlist",new{session_id="session",operation="join"})).ReceiptId);
+        Assert.Equal(1,sends);
+        var queue=await Call(member,"get_waitlist",new{session_id="session"});
+        Assert.Equal("ok",queue.Status);Assert.True(Assert.Single(queue.Data!.Value.GetProperty("entries").EnumerateArray()).GetProperty("is_self").GetBoolean());
+        Assert.Equal("rejected",(await Call(await Add("105"),"manage_my_waitlist",new{session_id="session",operation="accept"})).Status);
+        var accepted=await Call(await Add("106","300"),"manage_my_waitlist",new{session_id="session",operation="accept"});
+        Assert.Equal("ok",accepted.Status);Assert.Equal("Accepted",accepted.Data!.Value.GetProperty("status").GetString());
+        Assert.Single(await db.SessionPlayers.AsNoTracking().Where(p=>p.SessionId=="session"&&p.PlayerProfile!=null&&p.PlayerProfile.ZaloUserId=="300").ToListAsync(ct));
+        Assert.Equal("rejected",(await Call(await Add("107","300"),"manage_my_waitlist",new{session_id="session",operation="leave"})).Status);
+        var updated=await Call(await Add("108"),"update_player_profile",new{session_id="session",player_id="player",gender="male",role="setter",level="good"});
+        Assert.Equal("ok",updated.Status);Assert.Equal("Setter",updated.Data!.Value.GetProperty("role").GetString());
+        Assert.Equal("rejected",(await Call(await Add("109","300"),"update_player_profile",new{session_id="session",player_id="player",gender="female"})).Status);
+        Assert.Equal("rejected",(await Call(await Add("110"),"update_player_profile",new{session_id="session",player_id="foreign-player",gender="male"})).Status);
+        Assert.Equal("invalid",(await Call(await Add("111"),"update_player_profile",new{session_id="session",player_id="player",gender="1"})).Status);
+        Assert.Equal(PlayerGender.Male,(await db.SessionPlayers.AsNoTracking().SingleAsync(p=>p.Id=="player",ct)).Gender);
+        Assert.Equal("forbidden",(await Call(member,"get_action_history",new{session_id="session",limit=8})).Status);
+        var actions=await Call(owner,"get_action_history",new{session_id="session",limit=8});
+        Assert.Equal("ok",actions.Status);Assert.Contains("UpdatePlayerProfile",actions.Data!.Value.GetRawText());
+        Assert.Equal("ok",(await Call(owner,"get_shared_slots",new{session_id="session"})).Status);
+        verified=false;
+        Assert.Equal("forbidden",(await Call(member,"get_my_activity",new{days=90})).Status);
+    }
+
     private sealed class Handler(Func<HttpRequestMessage,Task<HttpResponseMessage>> send):HttpMessageHandler
     { protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)=>send(request); }
 }

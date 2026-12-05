@@ -184,6 +184,7 @@ async def test_group_action_catalog_and_chain():
         assert {"get_settlement","create_settlement","publish_settlement_card","prepare_settlement_payment","commit_settlement_payment"} <= names
         assert {"get_captains","prepare_manual_captains","commit_manual_captains"} <= names
         assert {"list_upcoming_sessions","get_session_details","get_payment_qr","get_incomplete_profiles","sync_session_poll"} <= names
+        assert {"get_waitlist","manage_my_waitlist","get_shared_slots","get_action_history","update_player_profile","list_member_activity","get_my_activity","get_activity_sync_status"} <= names
         identity = (await call("tools/call", {"name": "get_current_user", "arguments": {}})).json()["result"]
         assert not identity.get("isError", False), identity
         info = identity["structuredContent"]
@@ -197,6 +198,14 @@ async def test_group_action_catalog_and_chain():
             ("get_payment_qr", {"session_id":"session1"}),
             ("get_incomplete_profiles", {"session_id":"session1"}),
             ("sync_session_poll", {"session_id":"session1","poll_id":"123","option_ids":["1"]}),
+            ("get_waitlist", {"session_id":"session1"}),
+            ("manage_my_waitlist", {"session_id":"session1","operation":"join"}),
+            ("get_shared_slots", {"session_id":"session1"}),
+            ("get_action_history", {"session_id":"session1"}),
+            ("update_player_profile", {"session_id":"session1","player_id":"p1","role":"setter"}),
+            ("list_member_activity", {"days":120,"filter":"no_vote","page_size":5}),
+            ("get_my_activity", {"days":30}),
+            ("get_activity_sync_status", {}),
             ("get_session_roster", {"session_id":"session1"}),
             ("preview_team_relationship", {"session_id":"session1","player_ids":["p1","p2"],"relation":"together"}),
             ("prepare_team_relationship", {"session_id":"session1","player_ids":["p1","p2"],"relation":"apart"}),
@@ -238,6 +247,14 @@ async def test_group_action_catalog_and_chain():
             ("action",request_id,"get_payment_qr",{"session_id":"session1"}),
             ("action",request_id,"get_incomplete_profiles",{"session_id":"session1"}),
             ("action",request_id,"sync_session_poll",{"session_id":"session1","poll_id":"123","option_ids":["1"]}),
+            ("action",request_id,"get_waitlist",{"session_id":"session1"}),
+            ("action",request_id,"manage_my_waitlist",{"session_id":"session1","operation":"join"}),
+            ("action",request_id,"get_shared_slots",{"session_id":"session1"}),
+            ("action",request_id,"get_action_history",{"session_id":"session1","limit":8}),
+            ("action",request_id,"update_player_profile",{"session_id":"session1","player_id":"p1","role":"setter"}),
+            ("action",request_id,"list_member_activity",{"days":120,"filter":"no_vote","page":1,"page_size":5}),
+            ("action",request_id,"get_my_activity",{"days":30}),
+            ("action",request_id,"get_activity_sync_status",{}),
             ("action",request_id,"get_session_roster",{"session_id":"session1"}),
             ("action",request_id,"preview_team_relationship",{"session_id":"session1","player_ids":["p1","p2"],"relation":"together","operation":"set"}),
             ("action",request_id,"prepare_team_relationship",{"session_id":"session1","player_ids":["p1","p2"],"relation":"apart","operation":"set"}),

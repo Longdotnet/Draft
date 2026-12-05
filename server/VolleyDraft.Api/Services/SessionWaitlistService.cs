@@ -32,7 +32,7 @@ public sealed class SessionWaitlistService(
         string displayName,
         string actorZaloUserId,
         string actorName,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool allowAiRewrite = true)
     {
         zaloUserId = NormalizeId(zaloUserId);
         displayName = Clean(displayName, 160) ?? $"Zalo {zaloUserId}";
@@ -90,7 +90,7 @@ public sealed class SessionWaitlistService(
         entry.UpdatedAt = now;
         entry.Version += 1;
         await db.SaveChangesAsync(cancellationToken);
-        await ProcessVacanciesAsync(sessionId, cancellationToken);
+        await ProcessVacanciesAsync(sessionId, cancellationToken, allowAiRewrite);
         await actionHistory.RecordAsync(sessionId, actorZaloUserId, actorName, "WaitlistJoin",
             $"Thêm {displayName} vào danh sách chờ của {session.Name}", before, cancellationToken);
         db.ChangeTracker.Clear();
@@ -107,7 +107,7 @@ public sealed class SessionWaitlistService(
         string zaloUserId,
         string actorZaloUserId,
         string actorName,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool allowAiRewrite = true)
     {
         zaloUserId = NormalizeId(zaloUserId);
         var session = await db.MatchSessions.AsNoTracking().SingleOrDefaultAsync(item => item.Id == sessionId, cancellationToken);
@@ -126,7 +126,7 @@ public sealed class SessionWaitlistService(
         entry.UpdatedAt = DateTimeOffset.UtcNow;
         entry.Version += 1;
         await db.SaveChangesAsync(cancellationToken);
-        await ProcessVacanciesAsync(sessionId, cancellationToken);
+        await ProcessVacanciesAsync(sessionId, cancellationToken, allowAiRewrite);
         await actionHistory.RecordAsync(sessionId, actorZaloUserId, actorName, "WaitlistLeave",
             $"Rút {entry.DisplayName} khỏi danh sách chờ của {session.Name}", before, cancellationToken);
         return ServiceResult<WaitlistMutationResult>.Success(new(await ToResponseAsync(entry, cancellationToken),
@@ -137,7 +137,7 @@ public sealed class SessionWaitlistService(
         string sessionId,
         string zaloUserId,
         string actorName,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool allowAiRewrite = true)
     {
         zaloUserId = NormalizeId(zaloUserId);
         var before = await actionHistory.CaptureAsync(sessionId, cancellationToken);
@@ -157,7 +157,7 @@ public sealed class SessionWaitlistService(
             entry.Version += 1;
             await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            await ProcessVacanciesAsync(sessionId, cancellationToken);
+            await ProcessVacanciesAsync(sessionId, cancellationToken, allowAiRewrite);
             return ServiceResult<WaitlistMutationResult>.Failure(StatusCodes.Status409Conflict,
                 "Lời mời này đã hết hạn và slot đã được chuyển cho người kế tiếp. Bạn có thể xin vào waitlist lại.");
         }
@@ -240,7 +240,7 @@ public sealed class SessionWaitlistService(
         string sessionId,
         string zaloUserId,
         string actorName,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool allowAiRewrite = true)
     {
         zaloUserId = NormalizeId(zaloUserId);
         var session = await db.MatchSessions.AsNoTracking().SingleOrDefaultAsync(item => item.Id == sessionId, cancellationToken);
@@ -256,7 +256,7 @@ public sealed class SessionWaitlistService(
         entry.UpdatedAt = DateTimeOffset.UtcNow;
         entry.Version += 1;
         await db.SaveChangesAsync(cancellationToken);
-        await ProcessVacanciesAsync(sessionId, cancellationToken);
+        await ProcessVacanciesAsync(sessionId, cancellationToken, allowAiRewrite);
         await actionHistory.RecordAsync(sessionId, zaloUserId, actorName, "WaitlistDecline",
             $"{entry.DisplayName} nhường lời mời slot của {session.Name} cho người kế tiếp", before, cancellationToken);
         return ServiceResult<WaitlistMutationResult>.Success(new(await ToResponseAsync(entry, cancellationToken),
@@ -292,10 +292,13 @@ public sealed class SessionWaitlistService(
             (session.StartTime is not null && session.StartTime <= now))
             return;
 
-        var expired = await db.SessionWaitlistEntries
+        var invitations = db.SessionWaitlistEntries
             .Where(item => item.SessionId == sessionId && item.Status == SessionWaitlistStatus.Invited &&
-                           item.InviteExpiresAt != null && item.InviteExpiresAt <= now)
-            .ToListAsync(cancellationToken);
+                           item.InviteExpiresAt != null);
+        // SQLite cannot translate DateTimeOffset ordering/range comparisons.
+        var expired = db.Database.IsSqlite()
+            ? (await invitations.ToListAsync(cancellationToken)).Where(item => item.InviteExpiresAt <= now).ToList()
+            : await invitations.Where(item => item.InviteExpiresAt <= now).ToListAsync(cancellationToken);
         foreach (var entry in expired)
         {
             entry.Status = SessionWaitlistStatus.Expired;
@@ -307,17 +310,17 @@ public sealed class SessionWaitlistService(
 
         var capacity = session.TeamCount * session.TeamSize;
         var effectiveCount = await GetEffectiveSlotCountAsync(sessionId, cancellationToken);
-        var activeInvites = await db.SessionWaitlistEntries.CountAsync(item =>
-            item.SessionId == sessionId && item.Status == SessionWaitlistStatus.Invited &&
-            item.InviteExpiresAt != null && item.InviteExpiresAt > now, cancellationToken);
+        var activeInvites = db.Database.IsSqlite()
+            ? (await invitations.AsNoTracking().ToListAsync(cancellationToken)).Count(item => item.InviteExpiresAt > now)
+            : await invitations.CountAsync(item => item.InviteExpiresAt > now, cancellationToken);
         var vacancyCount = Math.Max(0, capacity - effectiveCount - activeInvites);
         if (vacancyCount == 0) return;
 
-        var waiting = await db.SessionWaitlistEntries
-            .Where(item => item.SessionId == sessionId && item.Status == SessionWaitlistStatus.Waiting)
-            .OrderBy(item => item.CreatedAt).ThenBy(item => item.Id)
-            .Take(vacancyCount)
-            .ToListAsync(cancellationToken);
+        var waitingQuery = db.SessionWaitlistEntries
+            .Where(item => item.SessionId == sessionId && item.Status == SessionWaitlistStatus.Waiting);
+        var waiting = db.Database.IsSqlite()
+            ? (await waitingQuery.ToListAsync(cancellationToken)).OrderBy(item => item.CreatedAt).ThenBy(item => item.Id).Take(vacancyCount).ToList()
+            : await waitingQuery.OrderBy(item => item.CreatedAt).ThenBy(item => item.Id).Take(vacancyCount).ToListAsync(cancellationToken);
         if (waiting.Count == 0) return;
         var inviteMinutes = Math.Clamp(configuration.GetValue("ZaloBot:WaitlistInviteMinutes", 15), 5, 120);
         foreach (var entry in waiting)
@@ -368,14 +371,16 @@ public sealed class SessionWaitlistService(
 
     public async Task<IReadOnlyList<SessionWaitlistEntryResponse>> LoadResponsesAsync(string sessionId, CancellationToken cancellationToken = default)
     {
-        var rows = await db.SessionWaitlistEntries.AsNoTracking()
+        var query = db.SessionWaitlistEntries.AsNoTracking()
             .Where(item => item.SessionId == sessionId &&
                            item.Status != SessionWaitlistStatus.Cancelled &&
                            item.Status != SessionWaitlistStatus.Declined &&
-                           item.Status != SessionWaitlistStatus.Expired)
-            .OrderBy(item => item.Status == SessionWaitlistStatus.Accepted ? 1 : 0)
-            .ThenBy(item => item.CreatedAt)
-            .ToListAsync(cancellationToken);
+                           item.Status != SessionWaitlistStatus.Expired);
+        var rows = db.Database.IsSqlite()
+            ? (await query.ToListAsync(cancellationToken)).OrderBy(item => item.Status == SessionWaitlistStatus.Accepted ? 1 : 0)
+                .ThenBy(item => item.CreatedAt).ThenBy(item => item.Id).ToList()
+            : await query.OrderBy(item => item.Status == SessionWaitlistStatus.Accepted ? 1 : 0)
+                .ThenBy(item => item.CreatedAt).ThenBy(item => item.Id).ToListAsync(cancellationToken);
         var waitingPosition = 0;
         return rows.Select(item =>
         {
@@ -396,14 +401,17 @@ public sealed class SessionWaitlistService(
         return regular + shared;
     }
 
-    private async Task<int> GetPositionAsync(SessionWaitlistEntry entry, CancellationToken cancellationToken) =>
-        entry.Status is not (SessionWaitlistStatus.Waiting or SessionWaitlistStatus.Invited)
-            ? 0
-            : 1 + await db.SessionWaitlistEntries.AsNoTracking().CountAsync(item =>
-                item.SessionId == entry.SessionId &&
-                (item.Status == SessionWaitlistStatus.Waiting || item.Status == SessionWaitlistStatus.Invited) &&
-                (item.CreatedAt < entry.CreatedAt || item.CreatedAt == entry.CreatedAt && string.Compare(item.Id, entry.Id) < 0),
-                cancellationToken);
+    private async Task<int> GetPositionAsync(SessionWaitlistEntry entry, CancellationToken cancellationToken)
+    {
+        if (entry.Status is not (SessionWaitlistStatus.Waiting or SessionWaitlistStatus.Invited)) return 0;
+        var query = db.SessionWaitlistEntries.AsNoTracking().Where(item => item.SessionId == entry.SessionId &&
+            (item.Status == SessionWaitlistStatus.Waiting || item.Status == SessionWaitlistStatus.Invited));
+        return 1 + (db.Database.IsSqlite()
+            ? (await query.ToListAsync(cancellationToken)).Count(item => item.CreatedAt < entry.CreatedAt ||
+                item.CreatedAt == entry.CreatedAt && string.CompareOrdinal(item.Id, entry.Id) < 0)
+            : await query.CountAsync(item => item.CreatedAt < entry.CreatedAt ||
+                item.CreatedAt == entry.CreatedAt && string.Compare(item.Id, entry.Id) < 0, cancellationToken));
+    }
 
     private async Task<SessionWaitlistEntryResponse> ToResponseAsync(SessionWaitlistEntry entry, CancellationToken cancellationToken) =>
         ToResponse(entry, await GetPositionAsync(entry, cancellationToken));

@@ -1002,6 +1002,62 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             return await native(request_id,"publish_draft_card",session_id=session_id)
 
         @mcp.tool(**read_opts)
+        async def list_member_activity(request_id: RequestId,
+            days: Annotated[int,Field(ge=1,le=730)]=90,
+            filter: Literal["least_active","no_vote","no_message","all"]="least_active",
+            page: Annotated[int,Field(ge=1,le=50)]=1,
+            page_size: Annotated[int,Field(ge=1,le=30)]=10) -> dict[str, Any]:
+            """Organizer-only analysis using existing Draft activity engine. least_active implements old command 12 ranking. Read coverage before interpreting zero activity; never infer exact vote time. No kick or removal."""
+            return await native(request_id,"list_member_activity",days=days,filter=filter,page=page,page_size=page_size)
+
+        @mcp.tool(**read_opts)
+        async def get_my_activity(request_id: RequestId,
+            days: Annotated[int,Field(ge=1,le=730)]=90) -> dict[str, Any]:
+            """Read the actual sender's observed poll and chat activity with coverage limitations. Cannot select another actor."""
+            return await native(request_id,"get_my_activity",days=days)
+
+        @mcp.tool(**read_opts)
+        async def get_activity_sync_status(request_id: RequestId) -> dict[str, Any]:
+            """Organizer-only status of the current group's existing activity backfill. Does not start a new job."""
+            return await native(request_id,"get_activity_sync_status")
+
+        @mcp.tool(**read_opts)
+        async def get_waitlist(request_id: RequestId,
+            session_id: Annotated[str,Field(min_length=1,max_length=100)]) -> dict[str, Any]:
+            """Read the selected group's real waiting queue, accepted entries, own position and invite expiry. Stored invite is not proof of message delivery."""
+            return await native(request_id,"get_waitlist",session_id=session_id)
+
+        @mcp.tool(**write_opts)
+        async def manage_my_waitlist(request_id: RequestId,
+            session_id: Annotated[str,Field(min_length=1,max_length=100)],
+            operation: Literal["join","leave","accept","decline"]) -> dict[str, Any]:
+            """Only for the actual sender's explicit waitlist request. Resolve exact session and for accept/decline an existing active invitation. Never choose for another member; never interpret a pass-slot offer as a waitlist invite. Existing engine enforces capacity and queue. Report saved status, not unverified message delivery. Do not retry uncertain writes."""
+            return await native(request_id,"manage_my_waitlist",session_id=session_id,operation=operation)
+
+        @mcp.tool(**read_opts)
+        async def get_shared_slots(request_id: RequestId,
+            session_id: Annotated[str,Field(min_length=1,max_length=100)]) -> dict[str, Any]:
+            """Read saved shared slots and ordered participant IDs/names. No edits."""
+            return await native(request_id,"get_shared_slots",session_id=session_id)
+
+        @mcp.tool(**read_opts)
+        async def get_action_history(request_id: RequestId,
+            session_id: Annotated[str,Field(min_length=1,max_length=100)],
+            limit: Annotated[int,Field(ge=1,le=30)]=8) -> dict[str, Any]:
+            """Organizer-only read of recent actual Draft backend changes and undo eligibility flags. Does not undo or retract Zalo messages."""
+            return await native(request_id,"get_action_history",session_id=session_id,limit=limit)
+
+        @mcp.tool(**write_opts)
+        async def update_player_profile(request_id: RequestId,
+            session_id: Annotated[str,Field(min_length=1,max_length=100)],
+            player_id: Annotated[str,Field(min_length=1,max_length=100)],
+            gender: Literal["male","female"]|None=None,
+            role: Literal["attack","defense","setter","fullstack","new"]|None=None,
+            level: Literal["good","average","new"]|None=None) -> dict[str, Any]:
+            """Organizer-only explicit update of a uniquely resolved existing player. Use roster or missing profile IDs. Only provide user-specified fields, never infer from names or images. Existing engine updates scores and saved profile; status ok and applied=true prove saved values."""
+            return await native(request_id,"update_player_profile",session_id=session_id,player_id=player_id,gender=gender,role=role,level=level)
+
+        @mcp.tool(**read_opts)
         async def get_captains(request_id: RequestId,
             session_id: Annotated[str,Field(min_length=1,max_length=100)]) -> dict[str, Any]:
             """Read existing team captains and actual eligible session player IDs. Never choose players by guessing IDs."""
