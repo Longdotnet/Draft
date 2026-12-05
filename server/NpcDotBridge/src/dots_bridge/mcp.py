@@ -352,7 +352,7 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "For drafting a match, resolve its exact session_id from list_group_sessions, then get_draft_readiness. "
             "Use prepare_auto_draft only on an explicit request to divide the teams; it checks the actor, refreshes the poll "
             "and sends the actual confirmation prompt. On a new provider-bound confirmation, choose commit_auto_draft "
-            "when metadata.draft_proposal_kind is auto_draft, commit_team_relationship when team_relationship, commit_settlement_payment when settlement_payment, or commit_manual_captains when manual_captains. "
+            "when metadata.draft_proposal_kind is auto_draft, commit_team_relationship when team_relationship, commit_settlement_payment when settlement_payment, commit_manual_captains when manual_captains, or commit_share_slot when share_slot. "
             "A completed draft and a delivered image are separate outcomes: only image_delivery_status=delivered proves "
             "Court Index image delivery. If a match already has teams, use get_draft_result or publish_draft_card, not draft again. "
             "Do not ask users to type a numeric command. When image delivery is unconfirmed do not automatically resend; "
@@ -1039,6 +1039,20 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             session_id: Annotated[str,Field(min_length=1,max_length=100)]) -> dict[str, Any]:
             """Read saved shared slots and ordered participant IDs/names. No edits."""
             return await native(request_id,"get_shared_slots",session_id=session_id)
+
+        @mcp.tool(**write_opts)
+        async def prepare_share_slot(request_id: RequestId,
+            session_id: Annotated[str,Field(min_length=1,max_length=100)],
+            anchor_player_id: Annotated[str,Field(min_length=1,max_length=100)],
+            partner_player_ids: Annotated[list[Annotated[str,Field(min_length=1,max_length=100)]],Field(min_length=1,max_length=2)]) -> dict[str, Any]:
+            """Prepare an explicit share/rotation slot request for existing roster players only. Resolve IDs with get_session_roster. A non-organizer must own the anchor, be the primary holder, and before draft have a verified current poll vote; cannot move another existing drafted slot. The linked poll may be refreshed before preview. A delivered confirmation prompt is not a saved share. Does not open a pass-slot offer, add an external guest, or transfer a slot."""
+            return await native(request_id,"prepare_share_slot",session_id=session_id,anchor_player_id=anchor_player_id,partner_player_ids=partner_player_ids)
+
+        @mcp.tool(**write_opts)
+        async def commit_share_slot(request_id: RequestId,
+            proposal_id: Annotated[str,Field(pattern=r"^[a-f0-9]{64}$")]) -> dict[str, Any]:
+            """Apply exactly the server-sent share proposal only on a new event with metadata.draft_proposal_kind=share_slot, draft_proposal_status=confirmed and the exact draft_proposal_id. Existing engine checks constraints and saved shared slot membership. Only status ok and applied=true prove the saved slot. Never replay uncertain writes."""
+            return await native(request_id,"commit_share_slot",proposal_id=proposal_id)
 
         @mcp.tool(**read_opts)
         async def get_action_history(request_id: RequestId,

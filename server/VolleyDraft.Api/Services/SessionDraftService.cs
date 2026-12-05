@@ -780,7 +780,8 @@ public sealed class SessionDraftService(VolleyDraftDbContext db)
         string adminUserId,
         string sessionId,
         string anchorPlayerReference,
-        IReadOnlyList<ShareSlotParticipantInput> partnerInputs)
+        IReadOnlyList<ShareSlotParticipantInput> partnerInputs,
+        bool useCallerTransaction = false)
     {
         var inputs = partnerInputs
             .Where(item => !string.IsNullOrWhiteSpace(item.DisplayName))
@@ -800,7 +801,9 @@ public sealed class SessionDraftService(VolleyDraftDbContext db)
         // that preexisting unit of work before the share transaction starts so accepted and rejected
         // shares can isolate command-owned persistence from unrelated caller changes.
         var callerTrackedState = CaptureTrackedState();
-        await using var transaction = await db.Database.BeginTransactionAsync();
+        if (useCallerTransaction && db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("Caller transaction required for confirmed share.");
+        await using var transaction = useCallerTransaction ? null : await db.Database.BeginTransactionAsync();
         var committed = false;
         try
         {
@@ -1073,7 +1076,7 @@ public sealed class SessionDraftService(VolleyDraftDbContext db)
             .Select(player => player.DisplayName)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
-        await transaction.CommitAsync();
+        if (transaction is not null) await transaction.CommitAsync();
         RestoreCallerPendingState(callerTrackedState);
         committed = true;
         return ServiceResult<PreDraftSharedSlotResult>.Created(new(

@@ -885,6 +885,109 @@ public sealed class NpcGroupActionTests
         Assert.Equal("forbidden",(await Call(member,"get_my_activity",new{days=90})).Status);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Dot_share_slot_binds_roster_ids_actor_confirmation_and_state(bool postDraft)
+    {
+        var ct=CancellationToken.None;
+        await using var connection=new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        await using var db=new VolleyDraftDbContext(new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync(ct);
+        var schema=new NpcDotSchema();await schema.EnsureAsync(db,ct);
+        var config=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
+            ["NpcDot:Enabled"]="true",["NpcDot:HostEnabled"]="true",["NpcDot:AccountId"]="100",
+            ["NpcDot:OwnerId"]="200",["NPC_DOT_API_KEY"]=new string('a',32),["NpcDot:DraftDomainWritesEnabled"]="true"
+        }).Build();
+        db.Users.Add(new User{Id="admin",Email="share@example.test"});
+        db.ZaloConnections.Add(new ZaloConnection{Id="conn",AdminUserId="admin",AccountZaloId="100"});
+        db.MatchSessions.AddRange(
+            new MatchSession{Id="session",Name="Test",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="500",
+                BotEnabled=true,StartTime=DateTimeOffset.UtcNow.AddDays(1),TeamCount=3,TeamSize=2,BotOperatorZaloUserIdsJson="[\"200\"]"},
+            new MatchSession{Id="foreign",Name="Foreign",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="501",
+                BotEnabled=true,StartTime=DateTimeOffset.UtcNow.AddDays(1)});
+        db.SessionPlayers.AddRange(new SessionPlayer{Id="a",SessionId="session",DisplayName="Alpha",Gender=PlayerGender.Male,Score=3},
+            new SessionPlayer{Id="b",SessionId="session",DisplayName="Beta",Gender=PlayerGender.Male,Score=2},
+            new SessionPlayer{Id="c",SessionId="session",DisplayName="Gamma",Gender=PlayerGender.Male,Score=1},
+            new SessionPlayer{Id="f",SessionId="foreign",DisplayName="Foreign"});
+        if(postDraft)
+        {
+            db.MatchSessions.Local.Single(s=>s.Id=="session").Status=SessionStatus.Finished;
+            foreach(var (id,name,score) in new[]{("a","Alpha",3d),("b","Beta",2d),("c","Gamma",1d)})
+            {
+                db.Teams.Add(new Team{Id="team-"+id,SessionId="session",Name="Team "+id,TotalAverageScore=score});
+                db.DraftSlots.Add(new DraftSlot{Id="slot-"+id,SessionId="session",AssignedTeamId="team-"+id,
+                    DisplayName=name,Gender=PlayerGender.Male,AverageScore=score,
+                    Players=[new DraftSlotPlayer{SessionPlayerId=id,RotationOrder=1}]});
+            }
+        }
+        await db.SaveChangesAsync(ct);
+        var access=new NpcDotAccess(db,config);
+        await access.ExecuteCommandAsync("100","200","private","200","grant","/npc grant 300 member",ct);
+        var sequence=0;
+        async Task<NpcDotJob> Add(string actor="200")
+        {
+            var id=(++sequence).ToString();
+            var route=await access.ResolveAsync(new NpcDotEvent("group","100","500",actor,id,"test"),ct);
+            var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var j=new NpcDotJob{Id=id,Scope="group",AccountId="100",ThreadId="500",SenderId=actor,MessageId=id,
+                RequestId="req_"+id.PadLeft(32,'0'),Status="waiting",RouteFingerprint=route!.Fingerprint,
+                TextFingerprint="test",CreatedAt=now,ExpiresAt=now+180,NextAt=now};
+            db.NpcDotJobs.Add(j);await db.SaveChangesAsync(ct);return j;
+        }
+        var quotes=0;
+        using var client=new HttpClient(new Handler(async req=>{
+            var body=await req.Content!.ReadFromJsonAsync<JsonElement>(ct);
+            Assert.Equal("500",body.GetProperty("groupId").GetString());
+            var action=body.GetProperty("action").GetString();
+            if(action=="verify_membership")return new(HttpStatusCode.OK){Content=JsonContent.Create(new{status="ok"})};
+            Assert.Equal("quote_reply",action);
+            return new(HttpStatusCode.OK){Content=JsonContent.Create(new{status="ok",receiptId=(9000+ ++quotes).ToString()})};
+        })){BaseAddress=new Uri("http://localhost:3000/")};
+        var bridge=new ZaloBridgeClient(client);
+        var history=new ZaloBotActionHistoryService(db,NullLogger<ZaloBotActionHistoryService>.Instance);
+        var service=new NpcGroupAction(db,config,schema,bridge,NullLogger<NpcGroupAction>.Instance,history:history);
+        Task<NpcGroupActionResult> Call(NpcDotJob j,string action,object args)=>service.ExecuteAsync(new(j.RequestId,action,JsonSerializer.SerializeToElement(args)),ct);
+        object Plan(params string[] partners)=>new{session_id="session",anchor_player_id="a",partner_player_ids=partners};
+        Task Bind(NpcDotJob j,string quote)=>NpcDraftDomainWorkflow.BindConfirmationAsync(db,new ZaloIncomingMessageEvent(
+            "100","100","500",j.MessageId,j.SenderId,"Actor","đồng ý",[],true,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            new(quote,"100","Bot","Preview","text",null,null)),j.Id,ct);
+        Assert.Equal("rejected",(await Call(await Add("300"),"prepare_share_slot",Plan("b"))).Status);
+        Assert.Equal("rejected",(await Call(await Add(),"prepare_share_slot",Plan("f"))).Status);
+        Assert.Equal("invalid",(await Call(await Add(),"prepare_share_slot",Plan("b","b"))).Status);
+        var source=await Add();
+        var prepared=await Call(source,"prepare_share_slot",Plan("b","c"));
+        Assert.Equal("ok",prepared.Status);
+        Assert.Empty(await db.DraftSlots.Where(s=>s.Type==DraftSlotType.Shared).ToListAsync(ct));
+        var proposal=new{proposal_id=prepared.ReceiptId};
+        Assert.Equal("actual_confirmation_required",(await Call(source,"commit_share_slot",proposal)).Reason);
+        var wrong=await Add("300");await Bind(wrong,"9001");
+        Assert.Equal("actual_confirmation_required",(await Call(wrong,"commit_share_slot",proposal)).Reason);
+        await db.SessionPlayers.Where(p=>p.Id=="b").ExecuteUpdateAsync(s=>s.SetProperty(p=>p.Score,4),ct);
+        var stale=await Add();await Bind(stale,"9001");
+        Assert.Equal("proposal_state_changed",(await Call(stale,"commit_share_slot",proposal)).Reason);
+        Assert.Empty(await db.DraftSlots.Where(s=>s.Type==DraftSlotType.Shared).ToListAsync(ct));
+        var next=await Call(await Add(),"prepare_share_slot",Plan("b","c"));
+        Assert.Equal("ok",next.Status);
+        var confirmed=await Add();await Bind(confirmed,"9002");
+        var args=new{proposal_id=next.ReceiptId};
+        var result=await Call(confirmed,"commit_share_slot",args);
+        Assert.True(result.Status=="ok",$"{result.Status}: {result.Reason}");
+        Assert.True(result.Data!.Value.GetProperty("applied").GetBoolean());
+        var slot=Assert.Single(await db.DraftSlots.AsNoTracking().Include(s=>s.Players).Where(s=>s.Type==DraftSlotType.Shared).ToListAsync(ct));
+        Assert.Equal(DraftSlotType.Shared,slot.Type);
+        Assert.Equal(new[]{"a","b","c"},slot.Players.OrderBy(p=>p.RotationOrder).Select(p=>p.SessionPlayerId).ToArray());
+        if(postDraft)
+        {
+            Assert.Equal("team-a",slot.AssignedTeamId);
+            Assert.Single(await db.DraftSlots.AsNoTracking().Where(s=>s.SessionId=="session"&&s.AssignedTeamId!=null).ToListAsync(ct));
+        }
+        Assert.Equal(result.ReceiptId,(await Call(confirmed,"commit_share_slot",args)).ReceiptId);
+        Assert.Single(await db.ZaloBotActionHistory.ToListAsync(ct));
+        Assert.Equal(2,quotes);
+    }
+
     private sealed class Handler(Func<HttpRequestMessage,Task<HttpResponseMessage>> send):HttpMessageHandler
     { protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)=>send(request); }
 }

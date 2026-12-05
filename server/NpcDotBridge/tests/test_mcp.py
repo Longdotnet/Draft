@@ -185,6 +185,7 @@ async def test_group_action_catalog_and_chain():
         assert {"get_captains","prepare_manual_captains","commit_manual_captains"} <= names
         assert {"list_upcoming_sessions","get_session_details","get_payment_qr","get_incomplete_profiles","sync_session_poll"} <= names
         assert {"get_waitlist","manage_my_waitlist","get_shared_slots","get_action_history","update_player_profile","list_member_activity","get_my_activity","get_activity_sync_status"} <= names
+        assert {"prepare_share_slot","commit_share_slot"} <= names
         identity = (await call("tools/call", {"name": "get_current_user", "arguments": {}})).json()["result"]
         assert not identity.get("isError", False), identity
         info = identity["structuredContent"]
@@ -201,6 +202,8 @@ async def test_group_action_catalog_and_chain():
             ("get_waitlist", {"session_id":"session1"}),
             ("manage_my_waitlist", {"session_id":"session1","operation":"join"}),
             ("get_shared_slots", {"session_id":"session1"}),
+            ("prepare_share_slot", {"session_id":"session1","anchor_player_id":"p1","partner_player_ids":["p2","p3"]}),
+            ("commit_share_slot", {"proposal_id":"a"*64}),
             ("get_action_history", {"session_id":"session1"}),
             ("update_player_profile", {"session_id":"session1","player_id":"p1","role":"setter"}),
             ("list_member_activity", {"days":120,"filter":"no_vote","page_size":5}),
@@ -250,6 +253,8 @@ async def test_group_action_catalog_and_chain():
             ("action",request_id,"get_waitlist",{"session_id":"session1"}),
             ("action",request_id,"manage_my_waitlist",{"session_id":"session1","operation":"join"}),
             ("action",request_id,"get_shared_slots",{"session_id":"session1"}),
+            ("action",request_id,"prepare_share_slot",{"session_id":"session1","anchor_player_id":"p1","partner_player_ids":["p2","p3"]}),
+            ("action",request_id,"commit_share_slot",{"proposal_id":"a"*64}),
             ("action",request_id,"get_action_history",{"session_id":"session1","limit":8}),
             ("action",request_id,"update_player_profile",{"session_id":"session1","player_id":"p1","role":"setter"}),
             ("action",request_id,"list_member_activity",{"days":120,"filter":"no_vote","page":1,"page_size":5}),

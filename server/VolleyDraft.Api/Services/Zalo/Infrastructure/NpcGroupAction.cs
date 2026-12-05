@@ -22,7 +22,7 @@ public sealed class NpcGroupAction(
     private static readonly HashSet<string> ActivityReads = ["list_member_activity","get_my_activity","get_activity_sync_status"];
     private static readonly HashSet<string> SessionReads = ["get_session_details","list_upcoming_sessions","get_payment_qr","get_incomplete_profiles","get_waitlist","get_shared_slots","get_action_history"];
     private static readonly HashSet<string> DomainReads = ["get_session_roster","preview_team_relationship","get_draft_proposal","get_draft_readiness","get_draft_result","get_settlement","get_captains",..SessionReads,..ActivityReads];
-    private static readonly HashSet<string> DomainWrites = ["prepare_team_relationship","commit_team_relationship","prepare_auto_draft","commit_auto_draft","publish_draft_card","create_settlement","publish_settlement_card","sync_session_poll","prepare_settlement_payment","commit_settlement_payment","prepare_manual_captains","commit_manual_captains","manage_my_waitlist","update_player_profile"];
+    private static readonly HashSet<string> DomainWrites = ["prepare_team_relationship","commit_team_relationship","prepare_auto_draft","commit_auto_draft","publish_draft_card","create_settlement","publish_settlement_card","sync_session_poll","prepare_settlement_payment","commit_settlement_payment","prepare_manual_captains","commit_manual_captains","manage_my_waitlist","update_player_profile","prepare_share_slot","commit_share_slot"];
     private static readonly HashSet<string> ReadActions = ["list_polls", "read_poll", "list_reminders", "group_history","list_schedules","resolve_group_members","list_group_sessions","resolve_mention_targets",..HistoryQueries,..DomainReads];
     private static readonly HashSet<string> Mutations = ["react", "vote_poll", "create_reminder", "send_file", "send_video", "send_voice","create_schedule","cancel_schedule","manage_schedule","send_conditional_mentions",..DomainWrites];
     private static readonly HashSet<string> AdminActions = ["vote_poll", "create_reminder", "group_history","create_schedule","list_schedules","cancel_schedule","manage_schedule",..HistoryQueries];
@@ -186,6 +186,7 @@ public sealed class NpcGroupAction(
                                 "create_settlement" or "publish_settlement_card" or "prepare_settlement_payment" or "commit_settlement_payment"=>await new NpcSettlementDomain(db,job,zalo,config,integration).ExecuteAsync(action,request.Args,expires,ct),
                                 "sync_session_poll" or "manage_my_waitlist" or "update_player_profile"=>await new NpcDraftSessionDomain(db,job,config,integration,history,waitlists).ExecuteAsync(action,request.Args,expires,ct),
                                 "prepare_manual_captains" or "commit_manual_captains"=>await new NpcDraftCaptainWorkflow(db,job,zalo,config,integration,history).ExecuteAsync(action,request.Args,expires,ct),
+                                "prepare_share_slot" or "commit_share_slot"=>await new NpcShareSlotWorkflow(db,job,zalo,config,integration,history).ExecuteAsync(action,request.Args,expires,ct),
                                 _=>await new NpcDraftAutoWorkflow(db,job,zalo,config,integration,history,cards)
                                     .ExecuteAsync(action,request.Args,expires,ct)
                             };
