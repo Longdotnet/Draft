@@ -726,7 +726,8 @@ public sealed class ZaloIntegrationService(
         string adminUserId,
         string sessionId,
         ConfirmZaloPollImportRequest request,
-        bool preserveMissingProfileFields = false)
+        bool preserveMissingProfileFields = false,
+        Func<Task<bool>>? authorizeBeforeImport = null)
     {
         var linked = await GetLinkedSessionAsync(adminUserId, sessionId);
         if (linked.Result is not null)
@@ -772,6 +773,8 @@ public sealed class ZaloIntegrationService(
                 .Where(profile => decisions.Keys.Contains(profile.ZaloUserId))
                 .ToDictionaryAsync(profile => profile.ZaloUserId, StringComparer.Ordinal);
 
+            if (authorizeBeforeImport is not null && !await authorizeBeforeImport())
+                return ServiceResult<ZaloPollImportResultResponse>.Failure(StatusCodes.Status403Forbidden, "Yêu cầu đồng bộ không còn quyền thực thi.");
             await using var transaction = await db.Database.BeginTransactionAsync();
             var now = DateTimeOffset.UtcNow;
             var addedCount = 0;
@@ -898,7 +901,10 @@ public sealed class ZaloIntegrationService(
     public async Task<ServiceResult<ZaloPollImportResultResponse>> SyncLatestPollAsync(
         string adminUserId,
         string sessionId,
-        string? optionReference = null)
+        string? optionReference = null,
+        string? expectedPollId = null,
+        IReadOnlyList<string>? expectedOptionIds = null,
+        Func<Task<bool>>? authorizeBeforeImport = null)
     {
         var linked = await GetLinkedSessionAsync(adminUserId, sessionId);
         if (linked.Result is not null)
@@ -940,10 +946,20 @@ public sealed class ZaloIntegrationService(
             var previousImport = previousImports
                 .OrderByDescending(item => item.ImportedAt)
                 .FirstOrDefault();
-            var poll = previousImport is null
+            var explicitSource = expectedPollId is not null || expectedOptionIds is not null;
+            if (explicitSource && (string.IsNullOrWhiteSpace(expectedPollId) || expectedOptionIds is not { Count: > 0 }))
+                return BadRequest<ZaloPollImportResultResponse>("Cần poll và option xác định.");
+            if (explicitSource && previousImport is not null &&
+                (previousImport.ZaloGroupId != linked.Session.ZaloGroupId || previousImport.PollId != expectedPollId ||
+                 !ParseStringList(previousImport.SelectedOptionIdsJson).ToHashSet(StringComparer.Ordinal).SetEquals(expectedOptionIds!)))
+                return BadRequest<ZaloPollImportResultResponse>("Poll hoặc option không trùng nguồn đã liên kết với trận.");
+            var poll = explicitSource ? polls.FirstOrDefault(item => item.Id == expectedPollId) : previousImport is null
                 ? polls[0]
                 : polls.FirstOrDefault(item => item.Id == previousImport.PollId) ?? polls[0];
-            var selectedOptionIds = previousImport is not null && previousImport.PollId == poll.Id
+            if (poll is null) return BadRequest<ZaloPollImportResultResponse>("Không tìm thấy poll đã chọn trong nhóm.");
+            if (explicitSource && expectedOptionIds!.Any(id => !poll.Options.Any(option => option.Id == id)))
+                return BadRequest<ZaloPollImportResultResponse>("Option đã chọn không còn tồn tại trong poll.");
+            var selectedOptionIds = explicitSource ? expectedOptionIds!.ToList() : previousImport is not null && previousImport.PollId == poll.Id
                 ? ParseStringList(previousImport.SelectedOptionIdsJson)
                 : InferPollOptionIds(linked.Session, poll, optionReference);
             selectedOptionIds = selectedOptionIds
@@ -978,7 +994,7 @@ public sealed class ZaloIntegrationService(
                     selectedOptionIds,
                     preview.PollUpdatedAtUnixMs,
                     decisions),
-                preserveMissingProfileFields: true);
+                preserveMissingProfileFields: true, authorizeBeforeImport: authorizeBeforeImport);
             if (!importResult.IsSuccess || importResult.Value is null) return importResult;
 
             var activeZaloIds = preview.Candidates.Select(candidate => NormalizeId(candidate.ZaloUserId)).ToHashSet(StringComparer.Ordinal);

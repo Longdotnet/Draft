@@ -282,7 +282,7 @@ public sealed class SessionWaitlistService(
         }
     }
 
-    public async Task ProcessVacanciesAsync(string sessionId, CancellationToken cancellationToken = default)
+    public async Task ProcessVacanciesAsync(string sessionId, CancellationToken cancellationToken = default, bool allowAiRewrite = true)
     {
         var now = DateTimeOffset.UtcNow;
         var session = await db.MatchSessions.Include(item => item.ZaloConnection)
@@ -336,7 +336,7 @@ public sealed class SessionWaitlistService(
             var label = $"@{entry.DisplayName.TrimStart('@')}";
             var factual = $"{session.Name} vừa trống 1 slot và tới lượt bạn trong danh sách chờ. " +
                           $"Slot được giữ {inviteMinutes} phút; gõ @bot nhận slot để tham gia, hoặc @bot nhường người sau nếu bận.";
-            var styled = ai.IsConfigured
+            var styled = allowAiRewrite && ai.IsConfigured
                 ? await ai.RewriteFactualAnswerAsync(new ZaloAiRewriteContext(
                     "Thông báo tự động khi có slot trống cho người trong danh sách chờ",
                     entry.DisplayName,

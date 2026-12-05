@@ -676,6 +676,76 @@ public sealed class NpcGroupActionTests
         Assert.Single(await db.MatchSettlements.ToListAsync(ct));
     }
 
+    [Fact]
+    public async Task Draft_session_command_reads_return_actual_schedule_venue_poll_and_qr_only_for_original_group()
+    {
+        var ct=CancellationToken.None;
+        await using var connection=new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(ct);
+        await using var db=new VolleyDraftDbContext(new DbContextOptionsBuilder<VolleyDraftDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync(ct);
+        var schema=new NpcDotSchema();await schema.EnsureAsync(db,ct);
+        var config=new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
+            ["NpcDot:Enabled"]="true",["NpcDot:HostEnabled"]="true",["NpcDot:AccountId"]="100",
+            ["NpcDot:OwnerId"]="200",["NPC_DOT_API_KEY"]=new string('a',32),["NpcDot:DraftDomainWritesEnabled"]="true"
+        }).Build();
+        db.Users.Add(new User{Id="admin",Email="session-tools@example.test"});
+        db.ZaloConnections.Add(new ZaloConnection{Id="conn",AdminUserId="admin",AccountZaloId="100"});
+        db.MatchSessions.AddRange(
+            new MatchSession{Id="session",Name="Trận tới",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="500",BotEnabled=true,
+                StartTime=DateTimeOffset.UtcNow.AddDays(1),Location="Sân A",ParkingInstructions="Cổng B",
+                LocationImageUrl="https://example.test/venue.png",PaymentQrImageUrl="https://example.test/qr.png",PaymentInstructions="Ghi tên Zalo"},
+            new MatchSession{Id="foreign",Name="Nhóm khác",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="501",BotEnabled=true,StartTime=DateTimeOffset.UtcNow.AddDays(1)},
+            new MatchSession{Id="disabled",Name="Bot tắt",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="500",BotEnabled=false,StartTime=DateTimeOffset.UtcNow.AddDays(1)},
+            new MatchSession{Id="past",Name="Trận cũ",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="500",BotEnabled=true,StartTime=DateTimeOffset.UtcNow.AddDays(-1)},
+            new MatchSession{Id="later",Name="Trận sau",AdminUserId="admin",ZaloConnectionId="conn",ZaloGroupId="500",BotEnabled=true,StartTime=DateTimeOffset.UtcNow.AddDays(15)});
+        db.PollImports.Add(new PollImport{Id="import",SessionId="session",ImportedByUserId="admin",ZaloGroupId="500",
+            PollId="123",PollQuestion="Trận tới",SelectedOptionIdsJson="[\"456\"]"});
+        db.SessionPlayers.Add(new SessionPlayer{Id="missing",SessionId="session",DisplayName="Pin",IsPresent=true,Gender=PlayerGender.Unknown});
+        await db.SaveChangesAsync(ct);
+        var route=await new NpcDotAccess(db,config).ResolveAsync(new NpcDotEvent("group","100","500","200","1","test"),ct);
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var job=new NpcDotJob{Id="session-test",Scope="group",AccountId="100",ThreadId="500",SenderId="200",MessageId="1",
+            RequestId="req_"+new string('c',32),Status="waiting",RouteFingerprint=route!.Fingerprint,
+            TextFingerprint="test",CreatedAt=now,ExpiresAt=now+180,NextAt=now};
+        db.NpcDotJobs.Add(job);await db.SaveChangesAsync(ct);
+        var verified=true;
+        using var client=new HttpClient(new Handler(async req=>{
+            var body=await req.Content!.ReadFromJsonAsync<JsonElement>(ct);
+            Assert.Equal("500",body.GetProperty("groupId").GetString());
+            Assert.Equal("verify_membership",body.GetProperty("action").GetString());
+            return new(HttpStatusCode.OK){Content=JsonContent.Create(new{status=verified?"ok":"rejected"})};
+        })){BaseAddress=new Uri("http://localhost:3000/")};
+        var service=new NpcGroupAction(db,config,schema,new ZaloBridgeClient(client),NullLogger<NpcGroupAction>.Instance);
+        Task<NpcGroupActionResult> Call(string action,object args)=>service.ExecuteAsync(new(job.RequestId,action,JsonSerializer.SerializeToElement(args)),ct);
+        var upcoming=await Call("list_upcoming_sessions",new{days=7});
+        Assert.Equal("ok",upcoming.Status);
+        Assert.Equal("session",Assert.Single(upcoming.Data!.Value.GetProperty("sessions").EnumerateArray()).GetProperty("session_id").GetString());
+        Assert.Equal("invalid",(await Call("list_upcoming_sessions",new{days=31})).Status);
+        var details=await Call("get_session_details",new{session_id="session"});
+        Assert.Equal("ok",details.Status);Assert.Equal("Sân A",details.Data!.Value.GetProperty("location").GetString());
+        Assert.Equal("Cổng B",details.Data.Value.GetProperty("parking_instructions").GetString());
+        Assert.Equal("123",details.Data.Value.GetProperty("linked_poll").GetProperty("poll_id").GetString());
+        Assert.Equal("456",details.Data.Value.GetProperty("linked_poll").GetProperty("option_ids")[0].GetString());
+        Assert.DoesNotContain("adminUserId",details.Data.Value.GetRawText(),StringComparison.OrdinalIgnoreCase);
+        var qr=await Call("get_payment_qr",new{session_id="session"});
+        Assert.Equal("ok",qr.Status);Assert.True(qr.Data!.Value.GetProperty("configured").GetBoolean());
+        Assert.Equal("https://example.test/qr.png",qr.Data.Value.GetProperty("image_url").GetString());
+        Assert.False((await Call("get_payment_qr",new{session_id="past"})).Data!.Value.GetProperty("configured").GetBoolean());
+        var incomplete=await Call("get_incomplete_profiles",new{session_id="session"});
+        Assert.Equal("ok",incomplete.Status);
+        Assert.True(Assert.Single(incomplete.Data!.Value.GetProperty("players").EnumerateArray()).GetProperty("missing_gender").GetBoolean());
+        foreach(var action in new[]{"get_session_details","get_payment_qr","get_incomplete_profiles"})
+        {
+            Assert.Equal("rejected",(await Call(action,new{session_id="foreign"})).Status);
+            Assert.Equal("rejected",(await Call(action,new{session_id="disabled"})).Status);
+            Assert.Equal("invalid",(await Call(action,new{session_id="session",actor_id="other"})).Status);
+        }
+        verified=false;
+        Assert.Equal("forbidden",(await Call("get_payment_qr",new{session_id="session"})).Status);
+        Assert.Equal("forbidden",(await Call("list_upcoming_sessions",new{days=7})).Status);
+    }
+
     private sealed class Handler(Func<HttpRequestMessage,Task<HttpResponseMessage>> send):HttpMessageHandler
     { protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)=>send(request); }
 }

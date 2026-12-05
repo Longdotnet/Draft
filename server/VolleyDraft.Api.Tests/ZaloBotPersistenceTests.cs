@@ -231,8 +231,10 @@ public sealed class ZaloBotPersistenceTests
         Assert.False(storedPartner.IsInsideSharedSlot);
     }
 
-    [Fact]
-    public async Task Poll_refresh_imports_voter_who_just_selected_the_linked_option()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Poll_refresh_imports_voter_who_just_selected_the_linked_option(bool explicitSource)
     {
         await using var fixture = await DbFixture.CreateAsync();
         var configuration = new ConfigurationBuilder()
@@ -323,7 +325,21 @@ public sealed class ZaloBotPersistenceTests
             null!,
             null!);
 
-        var result = await integration.SyncLatestPollAsync("admin", session.Id);
+        if (explicitSource)
+        {
+            Assert.False((await integration.SyncLatestPollAsync("admin", session.Id,
+                expectedPollId: "foreign-poll", expectedOptionIds: ["option"])).IsSuccess);
+            Assert.False((await integration.SyncLatestPollAsync("admin", session.Id,
+                expectedPollId: "poll", expectedOptionIds: ["wrong-option"])).IsSuccess);
+            Assert.False((await integration.SyncLatestPollAsync("admin", session.Id,
+                expectedPollId: "poll", expectedOptionIds: ["option"],
+                authorizeBeforeImport: () => Task.FromResult(false))).IsSuccess);
+            Assert.Single(await fixture.Db.SessionPlayers.AsNoTracking().Where(p => p.SessionId == session.Id).ToListAsync());
+        }
+        var result = explicitSource
+            ? await integration.SyncLatestPollAsync("admin", session.Id, expectedPollId: "poll", expectedOptionIds: ["option"],
+                authorizeBeforeImport: () => Task.FromResult(true))
+            : await integration.SyncLatestPollAsync("admin", session.Id);
 
         Assert.True(result.IsSuccess, result.Error);
         fixture.Db.ChangeTracker.Clear();
