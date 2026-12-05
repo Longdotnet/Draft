@@ -28,8 +28,8 @@ public sealed class NpcGroupHistoryQuery(VolleyDraftDbContext db, NpcDotJob job,
     private static NpcGroupActionResult Invalid(string reason="invalid_history_args") => new("invalid", Reason:reason);
     private static NpcGroupActionResult Ok(object data) => new("ok", Data:JsonSerializer.SerializeToElement(data));
     private static string Clip(string value,int size)=>value.Length<=size?value:value[..size];
-    private static string Redact(string value)=>value.Contains("http",StringComparison.OrdinalIgnoreCase)
-        ?Links.Replace(value,"[link]"):value;
+    private static string Redact(string value)=>NpcDraftIngress.RedactVerificationCode(
+        value.Contains("http",StringComparison.OrdinalIgnoreCase)?Links.Replace(value,"[link]"):value);
     private static string SafeName(string? value)=>
         string.IsNullOrWhiteSpace(value)||value.All(char.IsAsciiDigit)||Regex.IsMatch(value,@"^Zalo \d+$",RegexOptions.IgnoreCase)
             ?"Member":Clip(Redact(value),100);

@@ -1,12 +1,13 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using VolleyDraft.Api.Contracts;
 
 namespace VolleyDraft.Api.Services;
 
 public sealed record NpcDotEvent(string Scope, string AccountId, string ThreadId, string SenderId,
     string MessageId, string Text, string? ImageUrl = null, bool AdminCommand = false, bool Continuation = false,
-    bool ContextFollow = false);
+    bool ContextFollow = false, ZaloIncomingMessageEvent? Original = null);
 
 public sealed record NpcDotRoute(Uri BaseUrl, string ApiKey, string Channel, string? SubscriptionId)
 {

@@ -47,7 +47,7 @@ public sealed partial class ZaloBotService
                 MessageId = messageId,
                 SenderId = NormalizeId(incoming.SenderId),
                 SenderName = Clean(incoming.SenderName, 160) ?? "Thành viên Zalo",
-                Content = Clean(incoming.Content, 4000) ?? string.Empty,
+                Content = Clean(NpcDraftIngress.RedactVerificationCode(incoming.Content), 4000) ?? string.Empty,
                 IsFromBot = false,
                 SentAt = ToSafeTimestamp(incoming.SentAtUnixMs),
                 ReceivedAt = DateTimeOffset.UtcNow
@@ -76,7 +76,7 @@ public sealed partial class ZaloBotService
             .Where(message => message.Id == storedMessage.Id &&
                               message.BotReplySentAt == null &&
                               (message.ReplyOutcome == null ||
-                               (message.ReplyOutcome != "throttled" && message.ReplyOutcome != "no_reply")) &&
+                               (message.ReplyOutcome != "throttled" && message.ReplyOutcome != "no_reply" && message.ReplyOutcome != "npc_routed")) &&
                               (message.ProcessingStartedAt == null || message.ProcessingStartedAt < leaseCutoff))
             .ExecuteUpdateAsync(updates => updates
                 .SetProperty(message => message.ProcessingStartedAt, DateTimeOffset.UtcNow)

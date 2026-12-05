@@ -566,6 +566,18 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
     quote: message.data.quote,
     mentions: normalizeMentions(message.data.mentions),
   },dotConfig);
+  // Preserve the native envelope for the Draft domain ownership decision. The
+  // backend must use the actual quote, actor and mention spans, not Dot prompt text.
+  const original = message.type === ThreadType.Group && typeof message.data.content === "string" ? {
+    accountId, botId: listener.botId, groupId: normalizeId(message.threadId),
+    messageId: normalizeId(message.data.msgId || message.data.cliMsgId || ""),
+    senderId: normalizeMemberId(String(message.data.uidFrom ?? "")),
+    senderName: String(message.data.dName || `Zalo ${message.data.uidFrom}`),
+    content: message.data.content, mentions: normalizeMentions(message.data.mentions),
+    mentionedBot: normalizeMentions(message.data.mentions).some(m => m.uid === listener.botId),
+    sentAtUnixMs: (() => { const ts = Number(message.data.ts ?? Date.now()); return ts < 10_000_000_000 ? ts * 1000 : ts; })(),
+    quote: normalizeMessageQuote(message.data.quote),
+  } : undefined;
   if(!dotEvent && message.type===ThreadType.Group && !message.isSelf &&
      accountId===dotConfig.accountId && dotConfig.enabled &&
      isNpcAddressCandidate(message.data.content))
@@ -580,7 +592,7 @@ async function handleIncomingMessage(accountId: string, listener: ActiveListener
       const url = new URL(listener.webhookUrl);
       url.pathname = url.pathname.replace(/\/events\/?$/, "/dot-events");
       if (!url.pathname.endsWith("/dot-events")) throw new Error("Invalid NPC event endpoint");
-      const accepted = await postWebhook(listener, dotEvent, url.toString());
+      const accepted = await postWebhook(listener, original ? { ...dotEvent, original } : dotEvent, url.toString());
       if(dotEvent.scope==="group"&&!accepted)
         console.info("[NPC] routed candidate not accepted",JSON.stringify({reason:"draft_http_403",continuation:!!dotEvent.continuation}));
       npcDotInboundGate.commit(reservation);

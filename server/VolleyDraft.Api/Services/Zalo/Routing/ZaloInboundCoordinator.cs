@@ -35,14 +35,15 @@ public sealed class ZaloInboundCoordinator(
 
     public async Task<ZaloInboundHandlingResult> HandleAsync(
         ZaloIncomingMessageEvent incoming,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool deterministicOnly = false)
     {
         // Free-tier protection is stage-aware: one pre-answer semantic/classifier call
         // may interpret the turn, while five answer calls are reserved so a user-facing
         // reply can walk every configured OpenRouter account when earlier accounts are
         // rate-limited. Provider health still skips accounts already cooling down.
         // Deterministic lanes consume no budget.
-        using var aiBudget = ZaloAiRequestBudget.Begin(preAnswerCalls: 1, answerCalls: 5);
+        using var aiBudget = ZaloAiRequestBudget.Begin(preAnswerCalls: deterministicOnly ? 0 : 1, answerCalls: deterministicOnly ? 0 : 5);
 
         // Explicit leave commands are wholly deterministic. Bypass other pre-route
         // modules, some of which can call an AI model before the legacy bot router.
@@ -84,6 +85,24 @@ public sealed class ZaloInboundCoordinator(
             CompletePreRouteAsync,
             ReleaseAsync,
             cancellationToken);
+    }
+
+    internal Task<ZaloInboundHandlingResult> HandleOwnedPreRouteAsync(
+        ZaloIncomingMessageEvent incoming,
+        Func<ZaloIncomingMessageEvent, CancellationToken, Task<bool>> handler,
+        CancellationToken ct) => DispatchClaimedAsync(incoming, TryClaimAsync, handler,
+            static (_, _) => Task.CompletedTask, CompletePreRouteAsync, ReleaseAsync, ct);
+
+    internal async Task RecordDotIngressAsync(ZaloIncomingMessageEvent incoming, CancellationToken ct)
+    {
+        var claim = await TryClaimAsync(incoming, ct);
+        if (!claim.IsTracked || claim.IsDuplicate) return;
+        await db.ZaloGroupMessages
+            .Where(m => m.Id == claim.MessageRowId && m.ProcessingToken == claim.Token)
+            .ExecuteUpdateAsync(u => u.SetProperty(m => m.ProcessingStartedAt, (DateTimeOffset?)null)
+                .SetProperty(m => m.ProcessingToken, (string?)null)
+                .SetProperty(m => m.SelectedIntent, "npc-dot")
+                .SetProperty(m => m.ReplyOutcome, "npc_routed"), ct);
     }
 
     internal static async Task<ZaloInboundHandlingResult> DispatchAsync(
@@ -177,7 +196,7 @@ public sealed class ZaloInboundCoordinator(
                 MessageId = messageId,
                 SenderId = NormalizeId(incoming.SenderId),
                 SenderName = Clean(incoming.SenderName, 160, "Thành viên Zalo"),
-                Content = Clean(incoming.Content, 4000, string.Empty),
+                Content = Clean(NpcDraftIngress.RedactVerificationCode(incoming.Content), 4000, string.Empty),
                 IsFromBot = false,
                 SentAt = ToSafeTimestamp(incoming.SentAtUnixMs),
                 ReceivedAt = now,
@@ -229,7 +248,7 @@ public sealed class ZaloInboundCoordinator(
         }
 
         if (storedMessage.BotReplySentAt is not null ||
-            storedMessage.ReplyOutcome is "throttled" or "no_reply" or PreRouteHandledOutcome)
+            storedMessage.ReplyOutcome is "throttled" or "no_reply" or "npc_routed" or PreRouteHandledOutcome)
         {
             logger.LogInformation(
                 "Zalo ingress duplicate skipped Account={AccountId} Group={GroupId} Message={MessageId} Outcome={Outcome}",
@@ -248,6 +267,7 @@ public sealed class ZaloInboundCoordinator(
                               message.BotReplySentAt == null &&
                               message.ReplyOutcome != "throttled" &&
                               message.ReplyOutcome != "no_reply" &&
+                              message.ReplyOutcome != "npc_routed" &&
                               message.ReplyOutcome != PreRouteHandledOutcome &&
                               (message.ProcessingStartedAt == null || message.ProcessingStartedAt < leaseCutoff))
             .ExecuteUpdateAsync(updates => updates

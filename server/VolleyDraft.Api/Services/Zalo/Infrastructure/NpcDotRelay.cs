@@ -90,7 +90,8 @@ public sealed class NpcDotRelay(
             "\0npc-photo:" + JsonSerializer.Serialize(new PhotoInput(incoming.Text, incoming.ImageUrl,contextFollow)));
         var now = Now;
         var ordered = incoming.Scope=="group" && access.Route.Channel=="npc-group" && NpcDotRouting.GroupOnly(configuration);
-        await using var orderTx = ordered ? await db.Database.BeginTransactionAsync(ct) : null;
+        await using var orderTx = ordered && db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(ct) : null;
         var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "NpcDotJobs" ("Id","Scope","AccountId","ThreadId","SenderId","MessageId",
                 "RouteFingerprint","TextFingerprint","TextCipher","Status","CreatedAt","ExpiresAt",
@@ -830,6 +831,11 @@ public sealed class NpcDotSchema
                     ON "NpcDotJobs" ("Status", "NextAt");
                 CREATE INDEX IF NOT EXISTS "IX_NpcDotJobs_RequestId"
                     ON "NpcDotJobs" ("RequestId");
+                CREATE TABLE IF NOT EXISTS "NpcInboundOwners" (
+                    "Id" TEXT PRIMARY KEY NOT NULL,
+                    "Owner" TEXT NOT NULL,
+                    "CreatedAt" BIGINT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS "NpcDotNotices" (
                     "JobId" TEXT NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
                     "Sequence" BIGINT NOT NULL,

@@ -1,5 +1,6 @@
 import { normalizeId, normalizeMemberId } from "./pollLogic.js";
 import type { RawMessageQuote } from "./messageHistoryLogic.js";
+import type { IncomingGroupMessageEvent } from "./contracts.js";
 
 export type NpcDotScope = "private" | "group";
 export type NpcDotEvent = {
@@ -13,6 +14,7 @@ export type NpcDotEvent = {
   adminCommand?: boolean;
   continuation?: boolean;
   contextFollow?: boolean;
+  original?: IncomingGroupMessageEvent;
 };
 
 export function npcDotSettings(env: NodeJS.ProcessEnv = process.env) {

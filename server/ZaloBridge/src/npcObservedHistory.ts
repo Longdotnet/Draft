@@ -11,7 +11,8 @@ export function npcHistoryText(data:RawText, isSelf=false):NpcHistoryText|null {
   if(typeof data.content!=="string"||!data.content.trim()||!time||time>Date.now()+60000)return null;
   const name=typeof data.dName==="string"?data.dName.trim():"";
   return {sender:(name&&!/^\d+$/u.test(name)?name:isSelf?"NPC":"Member").slice(0,100),
-    text:data.content.replace(/https?:\/\/\S+/gu,"[link]").slice(0,1200),
+    text:data.content.replace(/https?:\/\/\S+/gu,"[link]")
+      .replace(/((?:xác minh|xac minh)\s+)[a-z0-9]{6}\b/giu,"$1[ẩn]").slice(0,1200),
     sent_at:new Date(time).toISOString()};
 }
 

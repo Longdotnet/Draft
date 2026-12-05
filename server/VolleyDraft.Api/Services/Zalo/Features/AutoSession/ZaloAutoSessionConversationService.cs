@@ -61,9 +61,16 @@ internal sealed class ZaloAutoSessionConversationService(
 
     public async Task<bool> TryHandleIncomingAsync(
         ZaloIncomingMessageEvent incoming,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool requireQuotedConversation = false)
     {
-        if (!configuration.GetValue("AutoSession:ConversationV3Enabled", true)) return false;
+        if (!configuration.GetValue("AutoSession:ConversationV3Enabled", true))
+        {
+            if (!requireQuotedConversation) return false;
+            await SendCreateSelectionEntryMessageAsync(incoming,
+                "Auto Session đang tắt; chưa tạo hay sửa website.", "quoted-draft-disabled", cancellationToken);
+            return true;
+        }
 
         var accountId = NormalizeId(incoming.AccountId);
         var groupId = NormalizeId(incoming.GroupId);
@@ -79,8 +86,23 @@ internal sealed class ZaloAutoSessionConversationService(
         var stronglyAddressed = incoming.MentionedBot;
         if (!string.IsNullOrWhiteSpace(quotedMessageId))
         {
-            conversation = await conversations.FindByQuotedBotMessageAsync(groupId, quotedMessageId, cancellationToken);
+            conversation = await conversations.FindByQuotedBotMessageAsync(groupId, quotedMessageId, cancellationToken,
+                accountId: requireQuotedConversation ? accountId : null, includeTerminal: requireQuotedConversation);
             stronglyAddressed = stronglyAddressed || conversation is not null;
+        }
+
+        if (requireQuotedConversation)
+        {
+            if (conversation is null || conversation.ExpiresAt <= DateTimeOffset.UtcNow ||
+                conversation.State is not (ZaloAutoSessionConversationState.PreviewSent or
+                    ZaloAutoSessionConversationState.Discussing or ZaloAutoSessionConversationState.Clarifying or
+                    ZaloAutoSessionConversationState.ReadyToConfirm))
+            {
+                await SendCreateSelectionEntryMessageAsync(incoming,
+                    "Bản nháp của tin nhắn bạn trả lời đã hết hạn hoặc đã đóng. Tui chưa tạo hay sửa website từ lệnh này. Hãy mở lại đúng poll và xác nhận bản nháp mới.",
+                    "quoted-draft-closed", cancellationToken);
+                return true;
+            }
         }
 
         var active = conversation is null
@@ -217,6 +239,16 @@ internal sealed class ZaloAutoSessionConversationService(
                     conversation.State,
                     conversation.LastQuestionType,
                     cancellationToken);
+        // In the restored exact-quote lane, an unrelated "tạo video/poll..."
+        // must not be mistaken for an instruction to execute the website draft.
+        if (requireQuotedConversation && interpretation.ExplicitExecute &&
+            !NpcDraftIngress.IsExplicitWebsiteApproval(ZaloBotService.ExtractQuestion(incoming)))
+        {
+            await SendCreateSelectionEntryMessageAsync(incoming,
+                "Tui chưa tạo website. Nếu muốn tạo đúng bản nháp này, hãy reply tin preview và nói rõ ‘tạo đi’.",
+                "quoted-draft-ambiguous-approval", cancellationToken);
+            return true;
+        }
         var turnIntent = selectorMutation
             ? shortcut == ConversationShortcut.CreateSelection ? "CreateSelection" : "ModifySelection"
             : shortcut == ConversationShortcut.None
@@ -736,10 +768,16 @@ internal sealed class ZaloAutoSessionConversationService(
                 if (!history.IsSupported) continue;
 
                 var oldestConversationAt = group.Min(item => item.CreatedAt).AddMinutes(-1).ToUnixTimeMilliseconds();
-                foreach (var message in history.Messages
-                             .Where(item => !item.IsFromBot && item.SentAtUnixMs >= oldestConversationAt)
-                             .OrderBy(item => item.SentAtUnixMs))
+                var candidates = history.Messages.Where(item => !item.IsFromBot && item.SentAtUnixMs >= oldestConversationAt)
+                    .OrderBy(item => item.SentAtUnixMs).ToList();
+                var ingress = serviceProvider.GetService<NpcDraftIngress>();
+                var consumed = ingress is null ? new HashSet<string>() : await ingress.ConsumedIdsAsync(
+                    connection.AccountZaloId, tracked.GroupId,
+                    candidates.Select(m => (m.SenderId, m.MessageId)), cancellationToken);
+                foreach (var message in candidates)
                 {
+                    if (consumed.Contains(NpcDotRouting.Hash("group", connection.AccountZaloId, tracked.GroupId,
+                            message.SenderId, message.MessageId))) continue;
                     var incoming = new ZaloIncomingMessageEvent(
                         connection.AccountZaloId,
                         string.Empty,

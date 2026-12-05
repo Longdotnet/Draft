@@ -17,6 +17,7 @@ public sealed class ZaloAutoSessionConversationStoreTests
             .UseSqlite(connection)
             .Options;
         await using var db = new VolleyDraftDbContext(options);
+        await db.Database.EnsureCreatedAsync();
         var store = new ZaloAutoSessionConversationStore(db);
         var now = DateTimeOffset.UtcNow;
 
@@ -93,6 +94,7 @@ public sealed class ZaloAutoSessionConversationStoreTests
             .UseSqlite(connection)
             .Options;
         await using var db = new VolleyDraftDbContext(options);
+        await db.Database.EnsureCreatedAsync();
         var store = new ZaloAutoSessionConversationStore(db);
         var now = DateTimeOffset.UtcNow;
 

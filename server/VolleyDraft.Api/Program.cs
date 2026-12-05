@@ -76,6 +76,7 @@ builder.Services.AddScoped<ZaloInboundCoordinator>();
 builder.Services.AddSingleton<NpcDotSchema>();
 builder.Services.AddSingleton<NpcDotWake>();
 builder.Services.AddScoped<NpcDotRelay>();
+builder.Services.AddScoped<NpcDraftIngress>();
 builder.Services.AddScoped<NpcPollAction>();
 builder.Services.AddScoped<NpcGroupAction>();
 builder.Services.AddScoped<NpcDotSchedule>();
@@ -354,6 +355,7 @@ app.MapPost("/api/internal/zalo/events", async (
     HttpContext httpContext,
     ZaloIncomingMessageEvent incoming,
     ZaloInboundCoordinator coordinator,
+    NpcDraftIngress draftIngress,
     IConfiguration configuration,
     CancellationToken cancellationToken) =>
 {
@@ -365,12 +367,14 @@ app.MapPost("/api/internal/zalo/events", async (
         return Results.Unauthorized();
     }
 
+    if (await draftIngress.SuppressesLegacyAsync(incoming, cancellationToken))
+        return Results.Ok(new { accepted = true, handledBy = "existing-owner" });
     var handling = await coordinator.HandleAsync(incoming, cancellationToken);
     return Results.Ok(new { accepted = handling.Accepted, handledBy = handling.HandledBy });
 });
 
 app.MapPost("/api/internal/zalo/dot-events", async (
-    HttpContext httpContext, NpcDotEvent incoming, NpcDotRelay relay,
+    HttpContext httpContext, NpcDotEvent incoming, NpcDraftIngress draftIngress,
     IConfiguration configuration, CancellationToken cancellationToken) =>
 {
     if (!NpcDotRouting.Enabled(configuration)) return Results.NotFound();
@@ -380,7 +384,7 @@ app.MapPost("/api/internal/zalo/dot-events", async (
     if (supplied.Count != 1 || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
             Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes(supplied.ToString())))
         return Results.Unauthorized();
-    return await relay.EnqueueAsync(incoming, cancellationToken)
+    return await draftIngress.RouteAsync(incoming, cancellationToken)
         ? Results.Accepted(value: new { accepted = true })
         : Results.StatusCode(403);
 });

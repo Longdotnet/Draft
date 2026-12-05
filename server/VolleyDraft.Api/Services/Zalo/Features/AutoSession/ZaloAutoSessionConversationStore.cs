@@ -278,7 +278,9 @@ internal sealed class ZaloAutoSessionConversationStore(VolleyDraftDbContext db)
     public async Task<ZaloAutoSessionConversationData?> FindByQuotedBotMessageAsync(
         string groupId,
         string messageId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? accountId = null,
+        bool includeTerminal = false)
     {
         await EnsureAsync(cancellationToken);
         const string sql = """
@@ -288,19 +290,33 @@ internal sealed class ZaloAutoSessionConversationStore(VolleyDraftDbContext db)
             WHERE c."GroupId" = @GroupId
               AND t."MessageId" = @MessageId
               AND t."Direction" = 'Bot'
-              AND c."State" IN ('PreviewSent','Discussing','Clarifying','ReadyToConfirm')
+              AND (@IncludeTerminal = 1 OR c."State" IN ('PreviewSent','Discussing','Clarifying','ReadyToConfirm'))
+            """;
+        const string accountScope = """
+              AND EXISTS (
+                SELECT 1 FROM "ZaloTrackedGroups" g JOIN "ZaloConnections" z ON z."Id" = g."ZaloConnectionId"
+                WHERE g."Id" = c."TrackedGroupId" AND g."GroupId" = c."GroupId"
+                  AND z."AccountZaloId" = @AccountId)
+            """;
+        const string order = """
             ORDER BY c."UpdatedAt" DESC
             LIMIT 1;
             """;
-        await using var command = await CreateCommandAsync(sql, cancellationToken);
+        await using var command = await CreateCommandAsync(sql + "\n" +
+            (string.IsNullOrEmpty(accountId) ? "" : accountScope) + "\n" + order, cancellationToken);
         AddParameter(command, "@GroupId", groupId);
         AddParameter(command, "@MessageId", messageId);
+        if (!string.IsNullOrEmpty(accountId)) AddParameter(command, "@AccountId", accountId);
+        AddParameter(command, "@IncludeTerminal", includeTerminal ? 1 : 0);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var conversation = await reader.ReadAsync(cancellationToken) ? ReadConversation(reader) : null;
         await reader.DisposeAsync();
-        return conversation is null
-            ? null
-            : await matchProposalsV4.HydrateDraftAsync(conversation, cancellationToken);
+        if (conversation is null) return null;
+        if (includeTerminal && (conversation.ExpiresAt <= DateTimeOffset.UtcNow ||
+            conversation.State is not (ZaloAutoSessionConversationState.PreviewSent or
+                ZaloAutoSessionConversationState.Discussing or ZaloAutoSessionConversationState.Clarifying or
+                ZaloAutoSessionConversationState.ReadyToConfirm))) return conversation;
+        return await matchProposalsV4.HydrateDraftAsync(conversation, cancellationToken);
     }
 
     public async Task<IReadOnlyList<ZaloAutoSessionConversationData>> GetActiveForGroupAsync(
