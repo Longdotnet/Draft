@@ -80,6 +80,8 @@ builder.Services.AddScoped<NpcDraftIngress>();
 builder.Services.AddScoped<NpcPollAction>();
 builder.Services.AddScoped<NpcGroupAction>();
 builder.Services.AddScoped<NpcDotSchedule>();
+builder.Services.AddScoped<NpcDraftCardQueue>();
+builder.Services.AddHostedService<NpcDraftCardWorker>();
 builder.Services.AddHostedService<NpcDotScheduleWorker>();
 builder.Services.AddHostedService<NpcDotRelayWorker>();
 builder.Services.AddHostedService<NpcDotTypingWorker>();

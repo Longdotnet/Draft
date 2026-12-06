@@ -79,7 +79,8 @@ internal sealed class NpcDraftDomainWorkflow(VolleyDraftDbContext db, NpcDotJob 
         var row=await LoadAsync(id,ct);
         if(row is null)return new("rejected",Reason:"proposal_not_found");
         if(row.Status=="applied"&&row.ResultJson is not null)
-            return JsonSerializer.Deserialize<NpcGroupActionResult>(row.ResultJson,JsonOptions)??new("uncertain");
+            return await NpcDraftCardQueue.WithCurrentDeliveryAsync(db,
+                JsonSerializer.Deserialize<NpcGroupActionResult>(row.ResultJson,JsonOptions)??new("uncertain"),ct);
         return new("ok",Data:JsonSerializer.SerializeToElement(new{proposal_id=id,kind=row.Kind,status=row.Status=="pending"&&row.ExpiresAt<=Now?"expired":row.Status,
             confirmed=row.ConfirmJobId==job.Id,applied=false}));
     }

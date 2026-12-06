@@ -354,8 +354,13 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
             "and sends the actual confirmation prompt. On a new provider-bound confirmation, choose commit_auto_draft "
             "when metadata.draft_proposal_kind is auto_draft, commit_team_relationship when team_relationship, commit_settlement_payment when settlement_payment, commit_manual_captains when manual_captains, or commit_share_slot when share_slot. "
             "A completed draft and a delivered image are separate outcomes: only image_delivery_status=delivered proves "
-            "Court Index image delivery. If a match already has teams, use get_draft_result or publish_draft_card, not draft again. "
-            "Do not ask users to type a numeric command. When image delivery is unconfirmed do not automatically resend; "
+            "Court Index image delivery. For questions about today's lineup, call get_draft_result directly without session_id; "
+            "it resolves the Vietnam local day and returns saved teams or the registered roster if draft is not complete. "
+            "If multiple matches are returned, resolve the intended session before continuing. "
+            "If a match already has teams, use get_draft_result or publish_draft_card, not draft again. "
+            "After commit_auto_draft or publish_draft_card returns queued/rendering/sending, immediately give the factual text result "
+            "and let the delivery worker send the image separately. Do not poll repeatedly or call publish again for the same queued image. "
+            "Do not ask users to type a numeric command. When image delivery is unconfirmed or failed do not automatically resend; "
             "report the saved result and ask whether the actor wants an explicit new send. "
             "For a payment book resolve the actual session using list_group_sessions. Use get_settlement with payments for the group payment roster or summary for organizers. "
             "For an explicit organizer request with a clear fee in VND per full slot use create_settlement; it creates a new book only and never changes or reopens an existing one. "
@@ -979,9 +984,10 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
 
         @mcp.tool(**read_opts)
         async def get_draft_result(request_id: RequestId,
-            session_id: Annotated[str,Field(min_length=1,max_length=100)]) -> dict[str, Any]:
-            """Read saved final teams, captains, slots and scores. Only a finished authoritative draft is returned; preferences or captain-only rows are not final teams."""
-            return await native(request_id,"get_draft_result",session_id=session_id)
+            session_id: Annotated[str,Field(min_length=1,max_length=100)]|None=None,
+            local_date: Annotated[str,Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]|None=None) -> dict[str, Any]:
+            """Read today's match in Vietnam by default, or specify local_date YYYY-MM-DD or exact session_id (not both). Returns choices if ambiguous, no_session if none. Only draft_completed=true proves saved final teams. If false, report not yet drafted and list actual registered roster when requested. Read-only, never starts a draft."""
+            return await native(request_id,"get_draft_result",session_id=session_id,local_date=local_date)
 
         @mcp.tool(**write_opts)
         async def prepare_auto_draft(request_id: RequestId,
@@ -992,13 +998,13 @@ def create_mcp(bridge: BridgeBackend, auth: AuthProvider | None) -> FastMCP:
         @mcp.tool(**write_opts)
         async def commit_auto_draft(request_id: RequestId,
             proposal_id: Annotated[str,Field(pattern=r"^[a-f0-9]{64}$")]) -> dict[str, Any]:
-            """Execute one approved auto-draft through the existing engine, persist history, generate and deliver the official Court Index image. Only on a new event with metadata.draft_proposal_kind=auto_draft, draft_proposal_status=confirmed and exact draft_proposal_id. Do not retry ambiguous execution. status ok and data.applied=true prove saved teams; image_delivery_status=delivered separately proves actual image delivery."""
+            """Execute one approved auto-draft through the existing engine, persist history, and queue the official Court Index image separately. Only on a new event with metadata.draft_proposal_kind=auto_draft, draft_proposal_status=confirmed and exact draft_proposal_id. Do not retry ambiguous execution. status ok and data.applied=true prove saved teams. Queued is not delivered: give the saved result now, do not wait or resend. get_draft_proposal can read current image delivery status."""
             return await native(request_id,"commit_auto_draft",proposal_id=proposal_id)
 
         @mcp.tool(**write_opts)
         async def publish_draft_card(request_id: RequestId,
             session_id: Annotated[str,Field(min_length=1,max_length=100)]) -> dict[str, Any]:
-            """Send the official existing Court Index image for a completed session to this group, without redrafting. Only for an explicit image/result publication request. Status ok and image_delivery_status=delivered prove provider delivery. Never repeat uncertain sends automatically."""
+            """Queue the official existing Court Index image for a completed session in this group, without redrafting. Only for an explicit publication request. Status ok and queued mean accepted for separate delivery, not delivered. Give the text result immediately; get_draft_result can read delivery status later. Never repeat uncertain sends automatically."""
             return await native(request_id,"publish_draft_card",session_id=session_id)
 
         @mcp.tool(**read_opts)

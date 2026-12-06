@@ -11,9 +11,11 @@ using VolleyDraft.Api.Contracts;
 using VolleyDraft.Api.Models;
 using VolleyDraft.Api.Services;
 using Xunit;
+using Xunit.Abstractions;
+using System.Diagnostics;
 
 namespace VolleyDraft.Api.Tests;
-public sealed class NpcGroupActionTests
+public sealed class NpcGroupActionTests(ITestOutputHelper output)
 {
     [Fact]
     public async Task Conditional_roster_uses_local_day_and_group_team_scope()
@@ -277,8 +279,10 @@ public sealed class NpcGroupActionTests
         Assert.Equal(6,await db.ZaloBotActionHistory.CountAsync(ct));
     }
 
-    [Fact]
-    public async Task Dot_draft_requires_bound_approval_and_sends_real_court_index_payload_without_redrafting()
+    [Theory]
+    [InlineData(6)]
+    [InlineData(18)]
+    public async Task Dot_draft_requires_bound_approval_and_sends_real_court_index_payload_without_redrafting(int playerCount)
     {
         var ct=CancellationToken.None;
         await using var connection=new SqliteConnection("Data Source=:memory:");
@@ -297,14 +301,14 @@ public sealed class NpcGroupActionTests
         db.ZaloConnections.Add(new ZaloConnection{Id="conn",AdminUserId="admin",AccountZaloId="100",EncryptedCredentials=protector.Protect("{}")});
         await db.SaveChangesAsync(ct);
         var engine=new SessionDraftService(db);
-        var created=await engine.CreateSessionAsync("admin",new CreateSessionRequest("Trận test MCP",3,2));
+        var created=await engine.CreateSessionAsync("admin",new CreateSessionRequest("Trận test MCP",3,playerCount/3));
         Assert.True(created.IsSuccess,created.Error);
         var sessionId=created.Value!.Id;
         var session=await db.MatchSessions.SingleAsync(x=>x.Id==sessionId,ct);
         session.ZaloConnectionId="conn";session.ZaloGroupId="500";session.BotEnabled=true;
         session.StartTime=DateTimeOffset.UtcNow.AddHours(2);session.BotOperatorZaloUserIdsJson="[\"200\"]";
         await db.SaveChangesAsync(ct);
-        for(var i=1;i<=6;i++)
+        for(var i=1;i<=playerCount;i++)
             Assert.True((await engine.AddPlayerAsync("admin",sessionId,new AddPlayerRequest("Player "+i,PlayerRole.New,PlayerLevel.New,PlayerGender.Male))).IsSuccess);
         db.ChangeTracker.Clear();
         var access=new NpcDotAccess(db,config);
@@ -318,7 +322,7 @@ public sealed class NpcGroupActionTests
                 TextFingerprint="test",CreatedAt=now,ExpiresAt=now+180,NextAt=now};
             db.NpcDotJobs.Add(job);await db.SaveChangesAsync(ct);return job;
         }
-        var quotes=0;var imageCalls=0;var imageDelivered=true;
+        var quotes=0;var imageCalls=0;var imageDelivered=true;var textReplies=new List<string>();
         using var client=new HttpClient(new Handler(async req=>{
             var body=await req.Content!.ReadFromJsonAsync<JsonElement>(ct);
             if(req.RequestUri!.AbsolutePath=="/v1/npc-group-actions")
@@ -337,10 +341,16 @@ public sealed class NpcGroupActionTests
                 return new(HttpStatusCode.OK){Content=JsonContent.Create(new BridgeMembersResponse([]))};
             Assert.Equal("/v1/group-messages",req.RequestUri.AbsolutePath);
             Assert.Equal("500",body.GetProperty("groupId").GetString());
+            if(!body.TryGetProperty("imageBase64",out var imageValue)||imageValue.ValueKind!=JsonValueKind.String)
+            {
+                textReplies.Add(body.GetProperty("message").GetString()!);
+                return new(HttpStatusCode.OK){Content=JsonContent.Create(new{sent=true,mock=false,messageId="9500"})};
+            }
             Assert.Equal("court-index.png",body.GetProperty("imageFileName").GetString());
             var bytes=Convert.FromBase64String(body.GetProperty("imageBase64").GetString()!);
             Assert.True(bytes.Length>1000);Assert.Equal(new byte[]{137,80,78,71,13,10,26,10},bytes.Take(8).ToArray());
             imageCalls++;
+            await Task.Delay(TimeSpan.FromSeconds(2),ct);
             return new(HttpStatusCode.OK){Content=JsonContent.Create(new{sent=true,mock=false,messageId=(9000+imageCalls).ToString(),imageDelivered})};
         })){BaseAddress=new Uri("http://localhost:3000/")};
         var zalo=new ZaloBridgeClient(client);
@@ -376,7 +386,14 @@ public sealed class NpcGroupActionTests
         var source=await Add("22");
         var ready=await Execute(source,"get_draft_readiness",args);
         Assert.Equal("ok",ready.Status);Assert.True(ready.Data!.Value.GetProperty("ready").GetBoolean());
-        Assert.Equal("rejected",(await Execute(source,"get_draft_result",args)).Status);
+        var beforeResult=await Execute(source,"get_draft_result",args);
+        Assert.Equal("ok",beforeResult.Status);
+        Assert.False(beforeResult.Data!.Value.GetProperty("draft_completed").GetBoolean());
+        Assert.Equal(playerCount,beforeResult.Data.Value.GetProperty("roster").GetArrayLength());
+        var date=session.StartTime!.Value.ToOffset(TimeSpan.FromHours(7)).ToString("yyyy-MM-dd");
+        var dateResult=await Execute(source,"get_draft_result",JsonSerializer.SerializeToElement(new{local_date=date}));
+        Assert.Equal(sessionId,dateResult.Data!.Value.GetProperty("session_id").GetString());
+        Assert.False(dateResult.Data.Value.GetProperty("draft_completed").GetBoolean());
         var prepare=await Execute(source,"prepare_auto_draft",args);
         Assert.Equal("ok",prepare.Status);Assert.Equal(2,quotes);Assert.Equal(0,imageCalls);
         var proposal=JsonSerializer.SerializeToElement(new{proposal_id=prepare.ReceiptId});
@@ -385,24 +402,69 @@ public sealed class NpcGroupActionTests
         await NpcDraftDomainWorkflow.BindConfirmationAsync(db,new ZaloIncomingMessageEvent("100","100","500",approved.MessageId,"200","Actor","đồng ý",[],true,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),new("8002","100","Bott","preview","text",null,null)),approved.Id,ct);
         var metadata=new Dictionary<string,object>();await NpcDraftDomainWorkflow.AddBoundMetadataAsync(db,approved,metadata,ct);
         Assert.Equal("auto_draft",metadata["draft_proposal_kind"]);
+        var timer=Stopwatch.StartNew();
         var commit=await Execute(approved,"commit_auto_draft",proposal);
+        output.WriteLine($"BENCHMARK local draft commit players={playerCount} (no render/upload): {timer.ElapsedMilliseconds} ms");
         Assert.Equal("ok",commit.Status);Assert.True(commit.Data!.Value.GetProperty("applied").GetBoolean());
         Assert.Equal("Finished",commit.Data.Value.GetProperty("status").GetString());
-        Assert.Equal("delivered",commit.Data.Value.GetProperty("image_delivery_status").GetString());
-        Assert.Equal("9001",commit.Data.Value.GetProperty("provider_message_id").GetString());
-        Assert.Equal(1,imageCalls);
+        Assert.Equal("queued",commit.Data.Value.GetProperty("image_delivery_status").GetString());
+        Assert.Equal(0,imageCalls);
         Assert.Equal(commit.ReceiptId,(await Execute(approved,"commit_auto_draft",proposal)).ReceiptId);
-        Assert.Equal(1,imageCalls);
+        var sameCard=await Execute(approved,"publish_draft_card",args);
+        Assert.Equal(commit.Data.Value.GetProperty("card_job_id").GetString(),sameCard.ReceiptId);
+        Assert.Equal(0,imageCalls);
         Assert.Equal(SessionStatus.Finished,(await db.MatchSessions.AsNoTracking().SingleAsync(x=>x.Id==sessionId,ct)).Status);
         Assert.Equal("draft_already_started",(await Execute(await Add("27"),"prepare_manual_captains",captainArgs)).Reason);
-        Assert.Equal(6,await db.DraftSlots.CountAsync(x=>x.SessionId==sessionId&&x.AssignedTeamId!=null,ct));
+        Assert.Equal(playerCount,await db.DraftSlots.CountAsync(x=>x.SessionId==sessionId&&x.AssignedTeamId!=null,ct));
         Assert.Single(await db.ZaloBotActionHistory.Where(x=>x.SessionId==sessionId&&x.ActionType=="AutoDraft").ToListAsync(ct));
+        // The text/receipt is recoverable even when the Dot turn deadline has
+        // already elapsed. An independent card job survives that deadline.
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        await db.NpcDotJobs.Where(j=>j.Id!=approved.Id).ExecuteUpdateAsync(s=>s.SetProperty(j=>j.Status,"done"),ct);
+        await db.NpcDotJobs.Where(j=>j.Id==approved.Id).ExecuteUpdateAsync(s=>s.SetProperty(j=>j.CreatedAt,now-181)
+            .SetProperty(j=>j.ExpiresAt,now+600).SetProperty(j=>j.NextAt,now),ct);
+        using var sidecar=new HttpClient(new Handler(req=>{
+            Assert.Equal(HttpMethod.Get,req.Method);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(new{
+                request_id=approved.RequestId,channel="npc-group",subscription_id="sub_"+new string('a',64),
+                reply_status="pending",delivery_status="accepted"})});
+        }));
+        var relay=new NpcDotRelay(db,config,protector,new Factory(sidecar),zalo,schema,new NpcDotWake(),NullLogger<NpcDotRelay>.Instance);
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.True(await relay.RunOneAsync(ct));
+        Assert.Contains("Đã lưu kết quả chia đội",Assert.Single(textReplies));
+        Assert.Equal(0,imageCalls);
+        var worker=new NpcDraftCardQueue(db,config,zalo,cards,history,NullLogger<NpcDraftCardQueue>.Instance);
+        timer.Restart();
+        Assert.True(await worker.RunOneAsync(ct));
+        output.WriteLine($"BENCHMARK local card worker players={playerCount} (includes simulated 2s upload): {timer.ElapsedMilliseconds} ms");
+        Assert.Equal(1,imageCalls);
+        Assert.False(await worker.RunOneAsync(ct));
+        var statusJob=await Add("28");
+        var status=await Execute(statusJob,"get_draft_proposal",proposal);
+        Assert.Equal("delivered",status.Data!.Value.GetProperty("image_delivery_status").GetString());
+        Assert.Equal("9001",status.Data.Value.GetProperty("provider_message_id").GetString());
+        var saved=await Execute(statusJob,"get_draft_result",args);
+        Assert.True(saved.Data!.Value.GetProperty("draft_completed").GetBoolean());
+        Assert.Equal("delivered",saved.Data.Value.GetProperty("image_delivery_status").GetString());
         var resend=await Add("24");
         imageDelivered=false;
         var result=await Execute(resend,"publish_draft_card",args);
-        Assert.Equal("uncertain",result.Status);
+        Assert.Equal("ok",result.Status);
+        Assert.Equal("queued",result.Data!.Value.GetProperty("image_delivery_status").GetString());
+        Assert.Equal(1,imageCalls);
+        Assert.True(await worker.RunOneAsync(ct));
         Assert.Equal(2,imageCalls);
-        Assert.Equal("uncertain",(await Execute(resend,"publish_draft_card",args)).Status);
+        var failed=await NpcDraftCardQueue.ReadAsync(db,result.ReceiptId!,ct);
+        Assert.Equal("uncertain",failed!.Status);
+        Assert.Equal(result.ReceiptId,(await Execute(resend,"publish_draft_card",args)).ReceiptId);
+        Assert.False(await worker.RunOneAsync(ct));
+        Assert.Equal(2,imageCalls);
+        var stale=await Execute(await Add("29"),"publish_draft_card",args);
+        Assert.Equal("queued",stale.Data!.Value.GetProperty("image_delivery_status").GetString());
+        await db.Teams.Where(t=>t.SessionId==sessionId).ExecuteUpdateAsync(s=>s.SetProperty(t=>t.TotalAverageScore,t=>t.TotalAverageScore+1),ct);
+        Assert.True(await worker.RunOneAsync(ct));
+        Assert.Equal("failed",(await NpcDraftCardQueue.ReadAsync(db,stale.ReceiptId!,ct))!.Status);
         Assert.Equal(2,imageCalls);
         Assert.Single(await db.ZaloBotActionHistory.Where(x=>x.SessionId==sessionId&&x.ActionType=="AutoDraft").ToListAsync(ct));
     }

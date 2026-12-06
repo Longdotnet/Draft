@@ -81,6 +81,7 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         var calls = 0;
         var subscription = "sub_" + new string('a', 64);
         var subscribed = false;
+        DateTimeOffset? replyTimestamp=null;
         var remote = new DelegateHandler(async request =>
         {
             calls++;
@@ -98,7 +99,7 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
                 return Json(new {request_id="req_converted",channel="npc-group",subscription_id=subscription});
             }
             return Json(new {request_id="req_converted",channel="npc-group",subscription_id=subscription,
-                reply_status="replied",delivery_status="accepted",reply="Group reply"});
+                reply_status="replied",delivery_status="accepted",reply="Group reply",replied_at=replyTimestamp});
         });
         var sent = new List<string>();
         using var provider = new HttpClient(new DelegateHandler(async request =>
@@ -137,6 +138,26 @@ public sealed class NpcDotRelayTests(ITestOutputHelper output)
         Assert.Equal(4,sent.Count);
         await db.Database.ExecuteSqlRawAsync("UPDATE \"NpcDotConversationLeases\" SET \"ExpiresAt\"=0",ct);
         Assert.False(await relay.EnqueueAsync(follow with { MessageId="expired-follow" },ct));
+        // A reply committed before the turn deadline must not be discarded just
+        // because the relay's final poll was delayed. A genuinely late reply
+        // is still rejected and no new model turn is submitted.
+        async Task CheckDeadline(string messageId,bool timely)
+        {
+            Assert.True(await relay.EnqueueAsync(group with {MessageId=messageId},ct));
+            Assert.True(await relay.RunOneAsync(ct));
+            var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            replyTimestamp=DateTimeOffset.FromUnixTimeSeconds(now-(timely?30:1));
+            await db.NpcDotJobs.Where(j=>j.MessageId==messageId).ExecuteUpdateAsync(s=>s
+                .SetProperty(j=>j.CreatedAt,now-190).SetProperty(j=>j.NextAt,now),ct);
+            var before=calls;
+            Assert.True(await relay.RunOneAsync(ct));
+            Assert.True(await relay.RunOneAsync(ct));
+            Assert.Equal(before+1,calls);
+            if(timely)Assert.Equal("Group reply",sent.Last());
+            else Assert.Contains("không chuyển sang AI khác",sent.Last());
+        }
+        await CheckDeadline("timely-reply-delayed-poll",true);
+        await CheckDeadline("late-reply-rejected",false);
     }
 
     [Fact]

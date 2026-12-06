@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using VolleyDraft.Api.Data;
 using VolleyDraft.Api.Models;
@@ -34,6 +35,7 @@ public sealed class NpcGroupAction(
         if (!NpcDotRouting.Enabled(config) || !NpcDotRouting.GroupOnly(config) ||
             !config.GetValue("NpcDot:ActionsEnabled", true)) return new("unavailable");
         var action = request.Action ?? "";
+        var elapsed=Stopwatch.StartNew();
         if (!Regex.IsMatch(request.RequestId ?? "", @"^req_[a-f0-9]{32}$") ||
             !(ReadActions.Contains(action) || Mutations.Contains(action)) ||
             request.Args.ValueKind != JsonValueKind.Object ||
@@ -100,6 +102,7 @@ public sealed class NpcGroupAction(
                 if(action=="list_schedules")return schedules is null?new("unavailable"):await schedules.ExecuteAsync(job,action,request.Args,access.Role=="super_admin",ct);
                 if(action=="list_group_sessions" || DomainReads.Contains(action))
                 {
+                    logger.LogInformation("NPC domain read request={RequestId} action={Action} stage=started",job.RequestId,action);
                     var membership=await zalo.ExecuteNpcGroupActionAsync(job.AccountId,job.ThreadId,job.SenderId,job.MessageId,
                         "verify_membership",JsonSerializer.SerializeToElement(new{}),false,Math.Min(job.ExpiresAt,job.CreatedAt+deadline),ct);
                     if(membership.Status!="ok")return new("forbidden",Reason:"membership_unverified");
@@ -120,11 +123,17 @@ public sealed class NpcGroupAction(
                     if (await AuthorizedAsync() is null || Math.Min(job.ExpiresAt,job.CreatedAt+deadline)<=Now ||
                         !await db.NpcDotJobs.AsNoTracking().AnyAsync(x=>x.Id==job.Id&&x.Status=="waiting",ct))
                         return new("forbidden",Reason:"domain_request_no_longer_authorized");
+                    logger.LogInformation("NPC domain read request={RequestId} action={Action} status={Status} reason={Reason} elapsed_ms={Elapsed}",
+                        job.RequestId,action,domainResult.Status,domainResult.Reason,elapsed.ElapsedMilliseconds);
                     return domainResult;
                 }
                 return await ForwardAsync(request.Args,access.Role is "admin" or "super_admin");
             }
-            catch (Exception) when (!ct.IsCancellationRequested) { return new("unavailable", Reason:"provider_read_unavailable"); }
+            catch (Exception ex) when (!ct.IsCancellationRequested) {
+                logger.LogWarning("NPC native read request={RequestId} action={Action} error={ErrorType} elapsed_ms={Elapsed}",
+                    job.RequestId,action,ex.GetType().Name,elapsed.ElapsedMilliseconds);
+                return new("unavailable", Reason:"provider_read_unavailable");
+            }
         }
 
         // Stable semantic hash, independent of the order of JSON object keys.
@@ -167,6 +176,7 @@ public sealed class NpcGroupAction(
                 var domainAction=DomainWrites.Contains(action);
                 if(domainAction)
                 {
+                    logger.LogInformation("NPC domain write request={RequestId} action={Action} stage=started",job.RequestId,action);
                     if(!config.GetValue("NpcDot:DraftDomainWritesEnabled",false))
                         result=new("unavailable",Reason:"draft_domain_writes_disabled");
                     else
@@ -201,7 +211,7 @@ public sealed class NpcGroupAction(
                 else if(result.Status is not ("ok" or "rejected" or "uncertain" or "invalid" or "unavailable")) result=new("uncertain");
             }
         }
-        catch (Exception) { logger.LogWarning("NPC action outcome unknown job={JobId} action={Action}",job.Id,action); }
+        catch (Exception ex) { logger.LogWarning("NPC action outcome unknown job={JobId} action={Action} error={ErrorType}",job.Id,action,ex.GetType().Name); }
         // An ambiguous provider outcome must survive process restart, not become a retry.
         try
         {
@@ -214,7 +224,8 @@ public sealed class NpcGroupAction(
                 """,persist.Token)!=1) return new("uncertain");
         }
         catch(Exception){return new("uncertain");}
-        logger.LogInformation("NPC native action job={JobId} action={Action} status={Status}",job.Id,action,result.Status);
+        logger.LogInformation("NPC native action job={JobId} request={RequestId} action={Action} status={Status} reason={Reason} elapsed_ms={Elapsed}",
+            job.Id,job.RequestId,action,result.Status,result.Reason,elapsed.ElapsedMilliseconds);
         return result;
     }
 

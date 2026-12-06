@@ -291,19 +291,23 @@ public sealed class NpcDotRelay(
             }
             else if (job.Status == "waiting")
             {
-                if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) && GroupDeadlineReached(job))
-                    ReadyFailure(job, "dot_group_deadline", "NPC chưa nhận được phản hồi từ Dot nhóm. Mình không chuyển sang AI khác.");
+                var finalProbe=job.Scope=="group"&&NpcDotRouting.StrictGroup(configuration)&&GroupDeadlineReached(job);
+                // Only the embedded group bridge supplies authoritative reply
+                // commit timestamps. Reconcile once, not a new model request.
+                if (finalProbe && (!NpcDotRouting.GroupOnly(configuration)||Now>job.CreatedAt+GroupDeadlineSeconds+60))
+                    await ReadyDeadlineAsync(job,ct);
                 else
                 {
                 using var request = Request(route, HttpMethod.Get, "api/messages/" + Uri.EscapeDataString(job.RequestId!));
                 using var client = clients.CreateClient("NpcDotBridge");
                 using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                requestTimeout.CancelAfter(TimeSpan.FromSeconds(25));
+                requestTimeout.CancelAfter(TimeSpan.FromSeconds(finalProbe?3:25));
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestTimeout.Token);
                 if (!response.IsSuccessStatusCode)
                 {
                     var code = (int)response.StatusCode;
-                    if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) && code is 401 or 403 or 404 or 409 or 422)
+                    if(finalProbe)await ReadyDeadlineAsync(job,ct);
+                    else if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) && code is 401 or 403 or 404 or 409 or 422)
                         ReadyFailure(job, "bridge_poll_" + code, "NPC không thể đọc phản hồi của Dot nhóm. Mình không chuyển sang AI khác.");
                     else Retry(job, "bridge_poll_" + code);
                 }
@@ -313,8 +317,14 @@ public sealed class NpcDotRelay(
                     ValidateResponse(value, route, job.RequestId);
                     var replyStatus = value.GetProperty("reply_status").GetString();
                     var deliveryStatus = value.GetProperty("delivery_status").GetString();
-                    if (job.Scope == "group" && NpcDotRouting.StrictGroup(configuration) && GroupDeadlineReached(job))
-                        ReadyFailure(job, "dot_group_deadline", "NPC chưa nhận được phản hồi từ Dot nhóm. Mình không chuyển sang AI khác.");
+                    var deadlineReached=job.Scope=="group"&&NpcDotRouting.StrictGroup(configuration)&&GroupDeadlineReached(job);
+                    var committedInTime=deadlineReached&&NpcDotRouting.GroupOnly(configuration)&&
+                        Now<=job.CreatedAt+GroupDeadlineSeconds+60&&replyStatus=="replied"&&
+                        value.TryGetProperty("replied_at",out var stamp)&&stamp.ValueKind==JsonValueKind.String&&
+                        stamp.TryGetDateTimeOffset(out var repliedAt)&&
+                        repliedAt.ToUnixTimeSeconds()>=job.CreatedAt&&repliedAt.ToUnixTimeSeconds()<job.CreatedAt+GroupDeadlineSeconds;
+                    if (deadlineReached&&!committedInTime)
+                        await ReadyDeadlineAsync(job,ct);
                     else if (replyStatus == "replied")
                     {
                         var reply = value.GetProperty("reply").GetString();
@@ -340,6 +350,7 @@ public sealed class NpcDotRelay(
                             job.Attempts = 0;
                             job.LastError = null;
                             Trace(job.Id, job.RequestId, "reply_observed");
+                            if(committedInTime)Trace(job.Id,job.RequestId,"reply_reconciled_after_deadline");
                         }
                     }
                     else if (replyStatus is "expired" or "cancelled" || deliveryStatus is "failed" or "cancelled")
@@ -437,6 +448,8 @@ public sealed class NpcDotRelay(
         catch (Exception)
         {
             if (job.Status == "sending") Finish(job, "uncertain", "send_outcome_unknown");
+            else if(job.Status=="waiting"&&job.Scope=="group"&&NpcDotRouting.StrictGroup(configuration)&&GroupDeadlineReached(job))
+                await ReadyDeadlineAsync(job,ct);
             else Retry(job, "bridge_or_storage_unavailable");
             logger.LogWarning("NPC Dot job {JobId} encountered {FailureCode}", job.Id, job.LastError);
         }
@@ -620,6 +633,53 @@ public sealed class NpcDotRelay(
 
     private int GroupDeadlineSeconds => Math.Clamp(configuration.GetValue("NpcDot:GroupDeadlineSeconds", 180), 30, 1800);
     private bool GroupDeadlineReached(NpcDotJob job) => Now - job.CreatedAt >= GroupDeadlineSeconds;
+
+    // A timed-out conversational response must not erase evidence of a
+    // committed business action. This is a deterministic receipt, not AI fallback.
+    private async Task ReadyDeadlineAsync(NpcDotJob job,CancellationToken ct)
+    {
+        if(NpcDotRouting.GroupOnly(configuration))
+        {
+            var rows=await db.Database.SqlQuery<NpcDraftDomainWorkflow.ProposalRow>($"""
+                SELECT p."Id",p."JobId",p."Kind",p."SessionId",p."PlanJson",p."ExpiresAt",p."Status",p."PromptMessageId",p."ConfirmJobId",p."ResultJson"
+                FROM "NpcDraftProposals" p JOIN "NpcDotJobs" j ON j."Id"=p."JobId"
+                WHERE p."ConfirmJobId"={job.Id} AND j."AccountId"={job.AccountId} AND j."ThreadId"={job.ThreadId}
+                  AND j."SenderId"={job.SenderId} AND j."RouteFingerprint"={job.RouteFingerprint}
+                  AND p."Status" IN ('applied','applying','uncertain') LIMIT 2
+                """).ToListAsync(ct);
+            if(rows.Count==1)
+            {
+                var row=rows[0];
+                var session=await db.MatchSessions.AsNoTracking().SingleOrDefaultAsync(s=>s.Id==row.SessionId&&
+                    s.ZaloGroupId==job.ThreadId&&s.BotEnabled&&s.ZaloConnection!=null&&
+                    s.ZaloConnection.AccountZaloId==job.AccountId&&s.ZaloConnection.Status==ZaloConnectionStatus.Connected,ct);
+                if(session is not null)
+                {
+                    var result=row.ResultJson is null?null:JsonSerializer.Deserialize<NpcGroupActionResult>(row.ResultJson,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                    if(row.Status=="applied"&&result?.Status=="ok"&&result.Data is JsonElement data&&
+                        data.TryGetProperty("applied",out var applied)&&applied.ValueKind==JsonValueKind.True)
+                    {
+                        result=await NpcDraftCardQueue.WithCurrentDeliveryAsync(db,result,ct);
+                        var text=row.Kind=="auto_draft" ? $"Đã lưu kết quả chia đội của {session.Name}." :
+                            $"Thao tác đã được xác nhận và lưu cho {session.Name}.";
+                        if(result.Data is JsonElement details&&details.TryGetProperty("image_delivery_status",out var image))
+                            text+=image.GetString() switch {
+                                "queued" or "rendering" or "sending" => " Ảnh đội hình đang được xử lý riêng.",
+                                "delivered" => " Ảnh đội hình đã được Zalo xác nhận giao.",
+                                _ => " Chưa xác nhận giao ảnh đội hình."
+                            };
+                        ReadyFailure(job,"dot_deadline_result_recovered",text+" Phản hồi hội thoại bị chậm; không chạy lại thao tác.");
+                        Trace(job.Id,job.RequestId,"domain_result_recovered");
+                        return;
+                    }
+                    ReadyFailure(job,"dot_deadline_domain_unconfirmed",
+                        $"Chưa xác minh được kết quả thao tác của {session.Name}. Không tự thực hiện lại; cần kiểm tra trạng thái đã lưu.");
+                    return;
+                }
+            }
+        }
+        ReadyFailure(job,"dot_group_deadline","NPC chưa nhận được phản hồi từ Dot nhóm. Mình không chuyển sang AI khác.");
+    }
 
     private void ReadyFailure(NpcDotJob job, string reason, string message)
     {
@@ -876,6 +936,22 @@ public sealed class NpcDotSchema
                     ON "NpcDraftProposals" ("PromptMessageId");
                 CREATE INDEX IF NOT EXISTS "IX_NpcDraftProposals_ConfirmJobId"
                     ON "NpcDraftProposals" ("ConfirmJobId");
+                CREATE TABLE IF NOT EXISTS "NpcDraftCardJobs" (
+                    "Id" TEXT PRIMARY KEY NOT NULL,
+                    "JobId" TEXT NOT NULL REFERENCES "NpcDotJobs" ("Id") ON DELETE CASCADE,
+                    "SessionId" TEXT NOT NULL,
+                    "Fingerprint" TEXT NOT NULL,
+                    "Status" TEXT NOT NULL,
+                    "CreatedAt" BIGINT NOT NULL,
+                    "ExpiresAt" BIGINT NOT NULL,
+                    "LeaseUntil" BIGINT NOT NULL,
+                    "ProviderMessageId" TEXT NULL,
+                    "Reason" TEXT NULL
+                );
+                CREATE INDEX IF NOT EXISTS "IX_NpcDraftCardJobs_StatusCreated"
+                    ON "NpcDraftCardJobs" ("Status","CreatedAt");
+                CREATE INDEX IF NOT EXISTS "IX_NpcDraftCardJobs_SessionCreated"
+                    ON "NpcDraftCardJobs" ("SessionId","CreatedAt");
                 CREATE TABLE IF NOT EXISTS "NpcDotActorSequence" (
                     "ScopeKey" TEXT PRIMARY KEY NOT NULL, "Ordinal" BIGINT NOT NULL
                 );
